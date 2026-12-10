@@ -173,7 +173,7 @@
                                 <i class="fa-solid fa-chart-line text-slate-400"></i>
                                 <span>Teacher Dashboard</span>
                             </a>
-                        {% elif user.role in ['department_admin', 'dashboard_viewer'] %}
+                        {% elif is_admin(user) or user.role == 'dashboard_viewer' %}
                             <a href="/teacher" class="text-xs sm:text-sm font-semibold text-slate-700 hover:text-indigo-600 px-2.5 py-1.5 rounded-lg hover:bg-slate-100 transition flex items-center gap-1.5">
                                 <i class="fa-solid fa-chalkboard-user text-slate-400"></i>
                                 <span>Studio</span>
@@ -224,7 +224,7 @@
                             <a href="/profile" class="flex items-center space-x-2 hover:opacity-85 transition group" title="View Profile">
                                 <div class="text-right hidden md:block">
                                     <p class="text-xs sm:text-sm font-bold text-slate-900 leading-tight group-hover:text-indigo-600 transition">{{ user.full_name }}</p>
-                                    <p class="text-[11px] text-slate-500 font-medium">ID: {{ user.user_id }} &bull; <span class="capitalize font-semibold {% if user.role == 'department_admin' %}text-indigo-600{% elif user.role == 'teacher' %}text-sky-600{% elif user.role == 'dashboard_viewer' %}text-purple-600{% else %}text-slate-600{% endif %}">{{ user.designation or user.role.replace('_', ' ') }}</span>{% if user.role == 'student' and user.enrolled_courses_summary %} &bull; <span class="text-indigo-600 font-medium hidden xl:inline" title="Enrolled: {{ user.enrolled_courses_summary }}">{{ user.enrolled_courses_summary }}</span>{% endif %}</p>
+                                    <p class="text-[11px] text-slate-500 font-medium">ID: {{ user.user_id }} &bull; <span class="capitalize font-semibold {% if is_admin(user) %}text-indigo-600{% elif user.role == 'teacher' %}text-sky-600{% elif user.role == 'dashboard_viewer' %}text-purple-600{% else %}text-slate-600{% endif %}">{{ user.designation or user.role.replace('_', ' ') }}</span>{% if user.role == 'student' and user.enrolled_courses_summary %} &bull; <span class="text-indigo-600 font-medium hidden xl:inline" title="Enrolled: {{ user.enrolled_courses_summary }}">{{ user.enrolled_courses_summary }}</span>{% endif %}</p>
                                 </div>
                                 {% if user.avatar_url %}
                                 <img src="{{ user.avatar_url }}" alt="{{ user.full_name }}" class="w-8 h-8 sm:w-9 sm:h-9 rounded-xl object-cover border border-slate-200 group-hover:border-indigo-300 transition shadow-xs">
@@ -263,7 +263,7 @@
                             <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
                             <span>{{ brand.accreditation_badge or 'Accredited Academic Portal' }}</span>
                         </span>
-                        {% if user and user.role == 'department_admin' %}
+                        {% if user and is_admin(user) %}
                         <a href="/department?tab=governance" class="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md bg-white/10 hover:bg-white/20 text-white text-[10px] font-semibold transition border border-white/20">
                             <i class="fa-solid fa-pen-to-square"></i>
                             <span>Edit Governance & Branding</span>

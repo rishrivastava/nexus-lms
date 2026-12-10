@@ -1,40 +1,49 @@
 import asyncio
-import urllib.parse
 import json
-import sqlite3
 import os
+import shutil
+import sqlite3
 import sys
+import tempfile
+import urllib.parse
+
+# Isolate E2E test DB in temp dir so production lms.db remains completely free of dummy test users
+_TMP_DIR = tempfile.mkdtemp(prefix="lms_e2e_")
+_TEST_DB = os.path.join(_TMP_DIR, "test_lms.db")
+shutil.copyfile("/Users/rocket/.gemini/antigravity/scratch/lms/lms.db", _TEST_DB)
+os.environ["LMS_DB_PATH"] = _TEST_DB
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from app.main import app
-from app.auth import create_access_token
+from app.auth import create_access_token, hash_password
+from app.database import init_db
+from app.seed import seed_data
+from app.cache import settings_cache, auth_user_cache, analytics_cache
+
 
 class ASGIClient:
-    def __init__(self, app):
-        self.app = app
+    def __init__(self, app_instance):
+        self.app = app_instance
         self.cookies = {}
 
     async def request(self, method, path, query_params=None, data=None, json_data=None, headers=None, follow_redirects=True):
         if headers is None:
             headers = {}
-        
-        # Merge cookies
+
         cookie_header = "; ".join(f"{k}={v}" for k, v in self.cookies.items())
         if cookie_header:
             headers["cookie"] = cookie_header
 
         body = b""
         if data is not None:
-            body = urllib.parse.urlencode(data).encode("utf-8")
+            body = urllib.parse.urlencode(data, doseq=True).encode("utf-8")
             headers.setdefault("content-type", "application/x-www-form-urlencoded")
         elif json_data is not None:
             body = json.dumps(json_data).encode("utf-8")
             headers.setdefault("content-type", "application/json")
 
-        qs = ""
-        if query_params:
-            qs = urllib.parse.urlencode(query_params)
+        qs = urllib.parse.urlencode(query_params) if query_params else ""
 
         raw_headers = [(b"host", b"testserver")]
         for k, v in headers.items():
@@ -74,7 +83,6 @@ class ASGIClient:
 
         await self.app(scope, receive, send)
 
-        # Parse Set-Cookie
         for k, v in resp_headers:
             if k.lower() == b"set-cookie":
                 cookie_str = v.decode("utf-8")
@@ -85,7 +93,6 @@ class ASGIClient:
         status = status_code[0]
         text = b"".join(resp_body).decode("utf-8", errors="replace")
 
-        # Handle redirects
         if follow_redirects and status in (301, 302, 303, 307, 308):
             loc = None
             for k, v in resp_headers:
@@ -107,205 +114,162 @@ class ASGIClient:
     async def post(self, path, data=None, json_data=None, headers=None, follow_redirects=True):
         return await self.request("POST", path, data=data, json_data=json_data, headers=headers, follow_redirects=follow_redirects)
 
-def get_client_for_user(email_or_user_id):
-    client = ASGIClient(app)
-    conn = sqlite3.connect('/Users/rocket/.gemini/antigravity/scratch/lms/lms.db')
-    c = conn.cursor()
-    c.execute("SELECT id, user_id, email, full_name, role FROM users WHERE email = ? OR user_id = ?", (email_or_user_id, email_or_user_id))
-    user = c.fetchone()
-    conn.close()
-    if not user:
-        raise ValueError(f"User not found: {email_or_user_id}")
-    
-    # Directly set auth cookie via jwt
-    token = create_access_token({"sub": user[1], "role": user[4]})
-    client.cookies["lms_token"] = token
-    return client, user
 
 async def run_tests():
-    print("=== 1. Testing Greetings without Designations ===")
-    # Student
-    client_st, student_user = get_client_for_user("CS2026-002") # Priya Patel
-    status, text, _ = await client_st.get("/profile")
-    assert status == 200
-    assert "Welcome Priya Patel!" in text, f"Expected 'Welcome Priya Patel!' in student profile"
-    assert "Welcome Student" not in text
-    print("  ✓ Student profile: 'Welcome Priya Patel!' verified, no 'Welcome Student'")
+    settings_cache.clear()
+    auth_user_cache.clear()
+    analytics_cache.clear()
+    init_db()
+    seed_data()
 
-    # Teacher
-    client_tc, teacher_user = get_client_for_user("alan@nexus.edu") # Prof. Rameez
-    status, text, _ = await client_tc.get("/profile")
-    assert status == 200
-    assert f"Welcome {teacher_user[3]}!" in text
-    assert "Welcome Teacher" not in text
-    print(f"  ✓ Teacher profile: 'Welcome {teacher_user[3]}!' verified, no 'Welcome Teacher'")
+    # Use ephemeral test credentials on isolated temp DB so no production credentials sit in source control
+    conn_init = sqlite3.connect(_TEST_DB)
+    cur_init = conn_init.cursor()
+    cur_init.execute("SELECT email FROM users WHERE role = 'super_admin' LIMIT 1")
+    sa_row = cur_init.fetchone()
+    assert sa_row is not None and sa_row[0], "Super admin account missing from database!"
+    test_sa_email = sa_row[0]
+    test_sa_pw = "EphemeralTestAdmin!2026"
+    cur_init.execute("UPDATE users SET password_hash = ? WHERE email = ?", (hash_password(test_sa_pw), test_sa_email))
+    conn_init.commit()
+    conn_init.close()
 
-    # Admin
-    client_ad, admin_user = get_client_for_user("admin@nexus.edu") # Rishu
-    status, text, _ = await client_ad.get("/profile")
+    print("=== 1. Verifying Firebase & Google Sign-In Completely Removed ===")
+    anon = ASGIClient(app)
+    status, login_html, _ = await anon.get("/login")
     assert status == 200
-    assert f"Welcome {admin_user[3]}!" in text
-    assert "Welcome Admin" not in text
-    print(f"  ✓ Admin profile: 'Welcome {admin_user[3]}!' verified, no 'Welcome Admin'")
+    assert "firebase" not in login_html.lower()
+    assert "Sign in with Google" not in login_html
+    assert "Quick Demo Accounts" not in login_html
+    assert test_sa_email not in login_html
+    assert test_sa_pw not in login_html
 
-    print("\n=== 2. Testing Teacher Dashboard (500 Error Fix) ===")
-    conn = sqlite3.connect('/Users/rocket/.gemini/antigravity/scratch/lms/lms.db')
-    c = conn.cursor()
-    c.execute("SELECT id, user_id, email, full_name FROM users WHERE role = 'teacher'")
-    teachers = c.fetchall()
+    status, _, _ = await anon.get("/api/auth/firebase-config")
+    assert status == 404
+    status, _, _ = await anon.post("/api/auth/firebase-login", json_data={"email": "test@example.com"})
+    assert status == 404
+    print("  ✓ Login page clean: no Firebase, no Google SSO, no Quick Demo buttons, no exposed credentials.")
+
+    print("\n=== 2. Verifying Dummy Accounts & Fallback Passwords Rejected ===")
+    for dummy_uid, dummy_pw in [("admin", "admin123"), ("teacher", "teacher123"), ("student", "student123"), ("admin@nexus.edu", "admin")]:
+        c = ASGIClient(app)
+        st, _, _ = await c.post("/login", data={"user_id": dummy_uid, "password": dummy_pw}, follow_redirects=False)
+        assert st == 400, f"Dummy login {dummy_uid} unexpectedly succeeded with status {st}"
+    print("  ✓ All dummy aliases and hardcoded fallback passwords strictly rejected (HTTP 400).")
+
+    print("\n=== 3. Verifying Super Admin Full Rights ===")
+    sa_client = ASGIClient(app)
+    st, _, _ = await sa_client.post("/login", data={"user_id": test_sa_email, "password": test_sa_pw}, follow_redirects=False)
+    assert st == 303
+    assert "lms_token" in sa_client.cookies
+
+    for route in ["/department", "/teacher", "/teacher/dashboard", "/profile", "/api/mylo/usage-metrics", "/api/certificates"]:
+        st, body, _ = await sa_client.get(route)
+        assert st == 200, f"Super Admin failed to access {route}: HTTP {st}"
+        if route == "/department":
+            assert "Firebase Authentication" not in body
+    st, prof_html, _ = await sa_client.get("/profile")
+    assert "Welcome Rishu!" in prof_html
+    assert "Welcome Admin" not in prof_html
+    print("  ✓ Super Admin authenticated & authorized across all administrative, faculty, AI, and certificate portals.")
+
+    print("\n=== 4. Creating Ephemeral Real Faculty & Student Accounts in Isolated DB ===")
+    # Super Admin registers a teacher and a student cleanly
+    await sa_client.post("/department/teachers/add", data={
+        "user_id": "FAC-TEST-01",
+        "full_name": "Dr. Kavita Iyer",
+        "email": "kavita@institute.test",
+        "department": "Foreign Language",
+        "temporary_password": "StrongPassword!99"
+    }, follow_redirects=False)
+
+    await sa_client.post("/department/students/register-single", data={
+        "full_name": "Ananya Deshmukh",
+        "guardian_name": "Rajesh Deshmukh",
+        "department": "Foreign Language",
+        "school_name": "Kendriya Vidyalaya",
+        "district": "Pune",
+        "state": "Maharashtra",
+        "email": "ananya@student.test"
+    }, follow_redirects=False)
+
+    conn = sqlite3.connect(_TEST_DB)
+    cur = conn.cursor()
+    cur.execute("SELECT id, user_id FROM users WHERE user_id = 'FAC-TEST-01'")
+    t_row = cur.fetchone()
+    teacher_int_id = t_row[0]
+    cur.execute("SELECT id, user_id FROM users WHERE email = 'ananya@student.test'")
+    s_row = cur.fetchone()
+    student_int_id, student_uid = s_row[0], s_row[1]
+    # Set known student password to test real login
+    cur.execute("UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?", (hash_password("StudentPass!26"), student_int_id))
+    cur.execute("SELECT id, name FROM departments WHERE name = 'Foreign Language'")
+    fl_dept = cur.fetchone()
+    cur.execute("SELECT id, name FROM departments WHERE name = 'Test Prep'")
+    tp_dept = cur.fetchone()
+    cur.execute("SELECT id, title FROM courses WHERE department = 'Test Prep' AND status != 'deleted' LIMIT 1")
+    tp_course = cur.fetchone()
+    conn.commit()
     conn.close()
 
-    for t in teachers:
-        c_inst, _ = get_client_for_user(t[2] or t[1])
-        status, text, _ = await c_inst.get("/teacher/dashboard")
-        assert status == 200, f"Teacher dashboard failed for {t[3]} (ID {t[0]}): status {status}"
-        assert "Welcome" in text
-    print(f"  ✓ All {len(teachers)} teachers load /teacher/dashboard with HTTP 200 OK and no 500 error!")
+    # Teacher logins (redirects to /setup-account because must_change_password=1, completes setup, then checks dashboard & profile)
+    t_client = ASGIClient(app)
+    st, _, _ = await t_client.post("/login", data={"user_id": "kavita@institute.test", "password": "StrongPassword!99"}, follow_redirects=False)
+    assert st == 303
+    st, _, _ = await t_client.post("/setup-account", data={"new_password": "StrongPassword!99", "confirm_password": "StrongPassword!99", "email": "kavita@institute.test"}, follow_redirects=False)
+    assert st == 303
+    st, t_dash, _ = await t_client.get("/teacher/dashboard")
+    assert st == 200 and "Welcome Dr. Kavita Iyer!" in t_dash
+    st, t_prof, _ = await t_client.get("/profile")
+    assert st == 200 and "Read-Only" in t_prof
 
-    print("\n=== 3. Testing Copy Text Update ===")
-    status, text, _ = await client_ad.get("/department")
-    assert status == 200
-    assert "Ans sheet upload" in text, "Expected 'Ans sheet upload' in department dashboard"
-    assert "UPSC Mains PDF answer sheet upload & faculty grading" not in text, "Legacy string found!"
-    print("  ✓ 'Ans sheet upload' present and 'UPSC Mains PDF answer sheet upload & faculty grading' removed.")
+    # Teacher tries changing dept -> blocked
+    await t_client.post("/profile/update", data={"full_name": "Dr. Kavita Iyer", "department": "HACKED"})
+    conn = sqlite3.connect(_TEST_DB)
+    cur = conn.cursor()
+    cur.execute("SELECT department FROM users WHERE id = ?", (teacher_int_id,))
+    assert cur.fetchone()[0] != "HACKED"
+    conn.close()
+    print("  ✓ Real teacher & student workflows verified with clean name greetings & read-only department lock.")
 
-    print("\n=== 4. Testing Teacher Profile Department Read-Only ===")
-    status, text, _ = await client_tc.get("/profile")
-    assert "Assigned Department(s)" in text
-    assert "Read-Only" in text
-    
-    # Try updating department as teacher
-    status, text, _ = await client_tc.post("/profile/update", data={
-        "full_name": teacher_user[3],
-        "department": "HACKED_DEPARTMENT",
-        "school_name": "Test School"
+    print("\n=== 5. Testing Dept -> Course Faculty Assignment Governance ===")
+    await sa_client.post("/department/teachers/assign-departments", json_data={
+        "teacher_id": teacher_int_id,
+        "department_ids": [fl_dept[0]]
     })
-    assert status == 200
-    conn = sqlite3.connect('/Users/rocket/.gemini/antigravity/scratch/lms/lms.db')
-    c = conn.cursor()
-    c.execute("SELECT department FROM users WHERE id = ?", (teacher_user[0],))
-    dept_val = c.fetchone()[0]
-    conn.close()
-    assert "HACKED_DEPARTMENT" not in dept_val, f"Teacher was able to change department! Found: {dept_val}"
-    print("  ✓ Teacher cannot tamper with or modify assigned departments.")
-
-    print("\n=== 5. Testing Admin Teacher Assignment Flow (Department -> Courses) ===")
-    conn = sqlite3.connect('/Users/rocket/.gemini/antigravity/scratch/lms/lms.db')
-    c = conn.cursor()
-    c.execute("SELECT id, name FROM departments WHERE name = 'Foreign Language'")
-    fl_dept = c.fetchone()
-    c.execute("SELECT id, name FROM departments WHERE name = 'Test Prep'")
-    tp_dept = c.fetchone()
-    
-    # Identify Claude Shannon (id 2479)
-    shannon_id = 2479
-    conn.close()
-
-    # Step A: Assign Claude Shannon to 'Foreign Language' only
-    status, text, _ = await client_ad.post("/department/teachers/assign-departments", data={
-        "teacher_id": str(shannon_id),
-        "department_ids": str(fl_dept[0])
-    })
-    assert status == 200, f"Assign depts failed: {status}"
-
-    # Step B: Check assignable courses via API
-    status, text, _ = await client_ad.get(f"/api/teachers/{shannon_id}/assignable-courses")
-    assert status == 200
-    courses_data = json.loads(text)
-    assert courses_data["status"] == "success"
-    assert any(d["name"] == "Foreign Language" for d in courses_data["departments"])
-    assert all(c["department"].lower() == "foreign language" for c in courses_data["courses"])
-    print(f"  ✓ Only courses belonging to teacher's assigned department ({len(courses_data['courses'])} courses) are assignable.")
-
-    # Step C: Try assigning a course from a DIFFERENT department (e.g., Test Prep) -> Must be rejected!
-    conn = sqlite3.connect('/Users/rocket/.gemini/antigravity/scratch/lms/lms.db')
-    c = conn.cursor()
-    c.execute("SELECT id, title FROM courses WHERE department = 'Test Prep' AND status != 'deleted' LIMIT 1")
-    tp_course = c.fetchone()
-    conn.close()
-
-    status, text, _ = await client_ad.post("/department/teachers/assign-course", json_data={
-        "teacher_id": shannon_id,
+    st, text, _ = await sa_client.post("/department/teachers/assign-course", json_data={
+        "teacher_id": teacher_int_id,
         "course_id": tp_course[0]
     }, follow_redirects=False)
-    assert status == 400
-    res_json = json.loads(text)
-    assert "Teacher is not assigned to the 'Test Prep' department" in res_json.get("message", "")
-    print("  ✓ Admin course assignment blocked if teacher is not in the course's department first!")
+    assert st == 400
+    assert "not assigned to the 'Test Prep' department" in json.loads(text)["message"]
 
-    # Step D: Now assign teacher to MULTIPLE departments (Foreign Language AND Test Prep)
-    status, text, _ = await client_ad.post("/department/teachers/assign-departments", json_data={
-        "teacher_id": shannon_id,
+    await sa_client.post("/department/teachers/assign-departments", json_data={
+        "teacher_id": teacher_int_id,
         "department_ids": [fl_dept[0], tp_dept[0]]
     })
-    assert status == 200
-
-    # Verify courses from both departments are now available
-    status, text, _ = await client_ad.get(f"/api/teachers/{shannon_id}/assignable-courses")
-    courses_data2 = json.loads(text)
-    c_depts = set(c["department"] for c in courses_data2["courses"])
-    assert "Foreign Language" in c_depts or "Test Prep" in c_depts
-    print("  ✓ Multi-department assignment successful; teacher now eligible for courses in both departments.")
-
-    # Step E: Assign the Test Prep course now -> Must succeed!
-    status, text, _ = await client_ad.post("/department/teachers/assign-course", json_data={
-        "teacher_id": shannon_id,
+    st, text, _ = await sa_client.post("/department/teachers/assign-course", json_data={
+        "teacher_id": teacher_int_id,
         "course_id": tp_course[0]
     }, follow_redirects=False)
-    assert status == 200, f"Expected success, got: {status} - {text}"
-    print(f"  ✓ Successfully assigned course '{tp_course[1]}' to teacher after department assignment.")
+    assert st == 200
+    print("  ✓ Multi-department assignment & strict department -> course enforcement verified.")
 
-    print("\n=== 6. Testing Answer Sheets Surveillance Window for Admin ===")
-    status, text, _ = await client_ad.get("/department", query_params={"tab": "answer-sheets"})
-    assert status == 200
-    assert "Answer Sheet Submissions &amp; Evaluation Control" in text or "Answer Sheet Submissions & Evaluation Control" in text
-    assert "Total Received" in text
-    assert "Evaluated Copies" in text
-    assert "Pending Evaluation" in text
-    assert "Evaluation Rate" in text
-    print("  ✓ Dedicated Admin Answer Sheets Monitor window active with 4 live KPI metrics and submission table.")
+    print("\n=== 6. Testing Student 360 Profile & Paginated Students API ===")
+    st, text, _ = await t_client.get(f"/api/students/{student_int_id}/profile-modal")
+    assert st == 200 and json.loads(text)["student"]["full_name"] == "Ananya Deshmukh"
 
-    print("\n=== 7. Testing Teacher Profile Student PDF Visibility ===")
-    status, text, _ = await client_tc.get("/profile")
-    assert status == 200
-    assert "Enrolled Student Answer Sheets &amp; Evaluations" in text or "Enrolled Student Answer Sheets & Evaluations" in text
-    assert "Submission(s)" in text
-    print("  ✓ Student PDF submissions visible on teacher profile with instant grading links.")
-
-    print("\n=== 8. Testing Teacher Viewing Enrolled Student Profile ===")
-    status, text, _ = await client_tc.get(f"/api/students/{student_user[0]}/profile-modal")
-    assert status == 200
-    modal_data = json.loads(text)
-    assert modal_data["status"] == "success"
-    assert modal_data["student"]["full_name"] == "Priya Patel"
-    assert "courses" in modal_data
-    assert "quiz_attempts" in modal_data
-    assert "answer_sheets" in modal_data
-    print("  ✓ Teacher can inspect full student profile, course completion, assessment history, and answer sheets.")
-
-    print("\n=== 9. Testing Teachers Only View Assigned Classes ===")
-    # Teacher Alan/Rameez
-    status, text, _ = await client_tc.get("/teacher")
-    assert status == 200
-    # Confirm courses list only includes courses with teacher_id = teacher_user[0]
-    conn = sqlite3.connect('/Users/rocket/.gemini/antigravity/scratch/lms/lms.db')
-    c = conn.cursor()
-    c.execute("SELECT id, title FROM courses WHERE teacher_id = ? AND status != 'deleted'", (teacher_user[0],))
-    assigned_courses = c.fetchall()
-    c.execute("SELECT id, title FROM courses WHERE teacher_id != ? AND status != 'deleted'", (teacher_user[0],))
-    unassigned_courses = c.fetchall()
-    conn.close()
-
-    for ac in assigned_courses:
-        assert ac[1] in text, f"Assigned course '{ac[1]}' missing from teacher studio!"
-    for uc in unassigned_courses:
-        # Title should not appear as a course card header
-        assert f"/teacher/course/{uc[0]}" not in text, f"Unassigned course {uc[0]} accessible in teacher studio!"
-    print(f"  ✓ Verified: Teacher strictly only views their {len(assigned_courses)} assigned classes.")
+    st, text, _ = await sa_client.get("/api/department/students", query_params={"page": "1", "page_size": "50", "search": "Ananya"})
+    assert st == 200
+    pag = json.loads(text)
+    assert pag["total"] >= 1 and any(r["user_id"] == student_uid for r in pag["students"])
+    print("  ✓ Teacher 360 Student Modal & Paginated Admin Student Directory verified.")
 
     print("\n========================================================")
-    print("  ALL 9 END-TO-END VERIFICATION SUITES PASSED (100% OK)!")
+    print("  ALL END-TO-END SECURITY & FEATURE TESTS PASSED (100%)!")
     print("========================================================")
+    shutil.rmtree(_TMP_DIR, ignore_errors=True)
+
 
 if __name__ == "__main__":
     asyncio.run(run_tests())

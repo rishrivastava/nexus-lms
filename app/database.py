@@ -1,27 +1,99 @@
 import sqlite3
 import os
+import threading
+import queue
 from typing import Optional, Dict, Any, List
 from contextlib import contextmanager
+from app.cache import settings_cache, drain_pending_heartbeats
 
 DB_PATH = os.environ.get("LMS_DB_PATH", os.path.join(os.path.dirname(os.path.dirname(__file__)), "lms.db"))
 UPLOAD_DIR = os.path.join(os.path.dirname(__file__), "static", "uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
-@contextmanager
-def get_db():
-    conn = sqlite3.connect(DB_PATH, timeout=30.0)
+_WRITE_LOCK = threading.RLock()
+_READ_POOL: queue.LifoQueue = queue.LifoQueue(maxsize=64)
+_WAL_CONFIGURED = False
+_WAL_LOCK = threading.Lock()
+
+
+def _configure_wal_once() -> None:
+    global _WAL_CONFIGURED
+    if _WAL_CONFIGURED:
+        return
+    with _WAL_LOCK:
+        if _WAL_CONFIGURED:
+            return
+        conn = sqlite3.connect(DB_PATH, timeout=30.0)
+        try:
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA synchronous = NORMAL;")
+            conn.execute("PRAGMA wal_autocheckpoint = 1000;")
+            conn.commit()
+            _WAL_CONFIGURED = True
+        finally:
+            conn.close()
+
+
+def _open_tuned_connection(read_only: bool = False) -> sqlite3.Connection:
+    _configure_wal_once()
+    conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON;")
-    conn.execute("PRAGMA journal_mode = WAL;")
     conn.execute("PRAGMA busy_timeout = 30000;")
+    conn.execute("PRAGMA cache_size = -65536;")     # 64 MB page cache
+    conn.execute("PRAGMA temp_store = MEMORY;")
+    conn.execute("PRAGMA mmap_size = 268435456;")   # 256 MB memory-mapped I/O
+    if read_only:
+        conn.execute("PRAGMA query_only = ON;")
+    else:
+        conn.execute("PRAGMA foreign_keys = ON;")
+    return conn
+
+
+@contextmanager
+def get_read_db():
+    """High-concurrency pooled read-only connection for 2,000-3,000 concurrent users."""
+    conn = None
+    try:
+        conn = _READ_POOL.get_nowait()
+    except queue.Empty:
+        conn = _open_tuned_connection(read_only=True)
     try:
         yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
     finally:
-        conn.close()
+        try:
+            _READ_POOL.put_nowait(conn)
+        except queue.Full:
+            conn.close()
+
+
+@contextmanager
+def get_db():
+    """Serialized write-safe connection eliminating SQLite 'database is locked' under concurrency."""
+    _configure_wal_once()
+    with _WRITE_LOCK:
+        conn = _open_tuned_connection(read_only=False)
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+def flush_pending_heartbeats() -> int:
+    """Flushes buffered user heartbeats in a single batched transaction."""
+    user_ids = drain_pending_heartbeats()
+    if not user_ids:
+        return 0
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.executemany(
+            "UPDATE users SET last_active_at = CURRENT_TIMESTAMP WHERE id = ?",
+            [(uid,) for uid in user_ids]
+        )
+    return len(user_ids)
 
 def init_db():
     with get_db() as conn:
@@ -68,8 +140,7 @@ def init_db():
             "avatar_url": "TEXT",
             "phone": "TEXT",
             "bio": "TEXT",
-            "firebase_uid": "TEXT",
-            "firebase_provider": "TEXT",
+            "is_super_admin": "INTEGER DEFAULT 0",
             "last_active_at": "TIMESTAMP"
         }
         for col, col_type in new_cols.items():
@@ -77,9 +148,9 @@ def init_db():
                 cursor.execute(f"ALTER TABLE users ADD COLUMN {col} {col_type}")
         cursor.execute("UPDATE users SET last_active_at = CURRENT_TIMESTAMP WHERE last_active_at IS NULL")
 
-        # Create index on normalized names for fast duplicate detection
+        # Create high-concurrency composite indexes for 7,000+ students
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_normalized ON users(normalized_name, normalized_guardian);")
-        cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_firebase ON users(firebase_uid);")
+        cursor.execute("DROP INDEX IF EXISTS idx_users_firebase;")
         
         # 2. Courses Table
         cursor.execute("""
@@ -612,15 +683,40 @@ def init_db():
             "mylo_ai_disabled_courses": "",
             "mylo_ai_disabled_subjects": "",
             "mylo_ai_disabled_students": "",
-            "mylo_ai_quiz_explanations_disabled_courses": "",
-            "firebase_auth_enabled": "1",
-            "firebase_api_key": "",
-            "firebase_auth_domain": "",
-            "firebase_project_id": "",
-            "firebase_app_id": ""
+            "mylo_ai_quiz_explanations_disabled_courses": ""
         }
         for k, v in default_settings.items():
             cursor.execute("INSERT OR IGNORE INTO system_settings (key, value) VALUES (?, ?)", (k, v))
+
+        # Remove any legacy Firebase auth settings
+        cursor.execute("DELETE FROM system_settings WHERE key LIKE 'firebase_%'")
+
+        # Create scale performance indexes across all relational tables (7,000+ students, 2,000-3,000 concurrent users)
+        perf_indexes = [
+            "CREATE INDEX IF NOT EXISTS idx_users_role_active ON users(role, last_active_at);",
+            "CREATE INDEX IF NOT EXISTS idx_users_role_dept ON users(role, department);",
+            "CREATE INDEX IF NOT EXISTS idx_users_role_uid ON users(role, user_id);",
+            "CREATE INDEX IF NOT EXISTS idx_users_email_nocase ON users(email COLLATE NOCASE);",
+            "CREATE INDEX IF NOT EXISTS idx_users_uid_nocase ON users(user_id COLLATE NOCASE);",
+            "CREATE INDEX IF NOT EXISTS idx_enrollments_user_course ON enrollments(user_id, course_id);",
+            "CREATE INDEX IF NOT EXISTS idx_enrollments_course_completed ON enrollments(course_id, completed_at);",
+            "CREATE INDEX IF NOT EXISTS idx_courses_teacher_status ON courses(teacher_id, status);",
+            "CREATE INDEX IF NOT EXISTS idx_courses_dept_status ON courses(department, status, is_published);",
+            "CREATE INDEX IF NOT EXISTS idx_modules_course_pos ON modules(course_id, position);",
+            "CREATE INDEX IF NOT EXISTS idx_lessons_module_pos ON lessons(module_id, position);",
+            "CREATE INDEX IF NOT EXISTS idx_lesson_progress_user_lesson ON lesson_progress(user_id, lesson_id, is_completed);",
+            "CREATE INDEX IF NOT EXISTS idx_lesson_progress_lesson ON lesson_progress(lesson_id, is_completed);",
+            "CREATE INDEX IF NOT EXISTS idx_quizzes_lesson ON quizzes(lesson_id);",
+            "CREATE INDEX IF NOT EXISTS idx_quiz_questions_quiz ON quiz_questions(quiz_id);",
+            "CREATE INDEX IF NOT EXISTS idx_quiz_attempts_user_quiz ON quiz_attempts(user_id, quiz_id, attempted_at);",
+            "CREATE INDEX IF NOT EXISTS idx_quiz_attempts_quiz ON quiz_attempts(quiz_id, passed);",
+            "CREATE INDEX IF NOT EXISTS idx_notifications_user_read ON notifications(user_id, is_read, created_at DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_answer_sheets_course_user ON answer_sheet_submissions(course_id, user_id, status);",
+            "CREATE INDEX IF NOT EXISTS idx_live_classes_course_status ON live_classes(course_id, status);",
+            "CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC);"
+        ]
+        for idx_sql in perf_indexes:
+            cursor.execute(idx_sql)
 
         # Always cleanse any legacy titles, learning made easy, or engineering references
         cursor.execute("UPDATE system_settings SET value = 'LEAD Group' WHERE key = 'platform_name'")
@@ -638,11 +734,16 @@ def init_db():
             cursor.execute("UPDATE users SET department = ? WHERE department = 'Computer Science' OR department IS NULL OR department LIKE '%Engineering%'", (dept_row[0],))
 
 def get_system_settings() -> dict:
-    with get_db() as conn:
+    cached = settings_cache.get("system_settings")
+    if cached is not None:
+        return dict(cached)
+    with get_read_db() as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT key, value FROM system_settings")
         rows = cursor.fetchall()
-        return {r["key"]: r["value"] for r in rows}
+        data = {r["key"]: r["value"] for r in rows}
+        settings_cache.set("system_settings", data, ttl=15.0)
+        return dict(data)
 
 def update_system_settings(settings: dict, conn=None):
     if conn:
@@ -660,9 +761,10 @@ def update_system_settings(settings: dict, conn=None):
                     INSERT INTO system_settings (key, value) VALUES (?, ?)
                     ON CONFLICT(key) DO UPDATE SET value = ?
                 """, (k, str(v), str(v)))
+    settings_cache.delete("system_settings")
 
 def get_dashboard_permissions() -> list:
-    with get_db() as conn:
+    with get_read_db() as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM dashboard_permissions ORDER BY widget_key ASC")
         return [dict(r) for r in cursor.fetchall()]
@@ -762,7 +864,7 @@ def notify_users(user_ids: list, title: str, message: str, link_url: str = None,
         print(f"Error notifying multiple users: {e}")
 
 def get_user_notifications(user_id: int, limit: int = 30) -> tuple:
-    with get_db() as conn:
+    with get_read_db() as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT COUNT(*) FROM notifications WHERE user_id = ? AND is_read = 0", (user_id,))
         unread_count = cursor.fetchone()[0]
@@ -786,7 +888,7 @@ def mark_all_notifications_read(user_id: int):
         cursor.execute("UPDATE notifications SET is_read = 1 WHERE user_id = ?", (user_id,))
 
 def get_notification_settings() -> list:
-    with get_db() as conn:
+    with get_read_db() as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM notification_settings ORDER BY event_type ASC")
         return [dict(r) for r in cursor.fetchall()]
@@ -1167,9 +1269,9 @@ def reissue_certificate(old_certificate_id: str, admin_user_id: int = None) -> d
         cert_dict["course_title"] = cert_dict.get("course_name", "")
         return cert_dict
 
-def list_certificates(status: str = None, search: str = None) -> list:
+def list_certificates(status: str = None, search: str = None, limit: int = 200) -> list:
     """Returns a list of all certificate records with optional status and search filtering."""
-    with get_db() as conn:
+    with get_read_db() as conn:
         cursor = conn.cursor()
         query = "SELECT * FROM certificates WHERE 1=1"
         params = []
@@ -1180,7 +1282,8 @@ def list_certificates(status: str = None, search: str = None) -> list:
             s = f"%{search.strip()}%"
             query += " AND (certificate_id LIKE ? OR student_name LIKE ? OR course_name LIKE ? OR student_uid LIKE ?)"
             params.extend([s, s, s, s])
-        query += " ORDER BY id DESC"
+        query += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
         cursor.execute(query, tuple(params))
         return [dict(r) for r in cursor.fetchall()]
 
@@ -1787,11 +1890,11 @@ def get_all_answer_sheets_summary(department: str = None, status: str = None) ->
             "evaluation_rate": eval_rate
         }
 
-def get_completed_students_without_certificates() -> list:
+def get_completed_students_without_certificates(limit: int = 100) -> list:
     """
     Finds enrolled students who have completed 100% of a course, but do not yet have an authentic certificate issued by Admin.
     """
-    with get_db() as conn:
+    with get_read_db() as conn:
         cursor = conn.cursor()
         cursor.execute("""
             SELECT e.user_id, e.course_id, e.completed_at,
@@ -1810,7 +1913,8 @@ def get_completed_students_without_certificates() -> list:
                   WHERE cert.student_id = e.user_id AND cert.course_id = e.course_id AND cert.status != 'revoked'
               )
             ORDER BY e.completed_at DESC, u.full_name ASC
-        """)
+            LIMIT ?
+        """, (limit,))
         return [dict(r) for r in cursor.fetchall()]
 
 # =========================================================================

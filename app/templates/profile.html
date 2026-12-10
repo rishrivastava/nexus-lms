@@ -32,7 +32,7 @@
                     Welcome {{ user.full_name }}!
                 </h1>
                 <span class="px-2.5 py-0.5 rounded-full text-xs font-bold uppercase tracking-wider
-                    {% if user.role == 'department_admin' %}bg-purple-100 text-purple-800
+                    {% if is_admin(user) %}bg-purple-100 text-purple-800
                     {% elif user.role == 'teacher' %}bg-indigo-100 text-indigo-800
                     {% else %}bg-emerald-100 text-emerald-800{% endif %}">
                     {{ user.designation or user.role.replace('_', ' ') }}

@@ -17,32 +17,32 @@
     },
     {
       "key": "admin_username",
-      "value": "admin@nexus.edu",
+      "value": "<ADMIN_EMAIL_OR_ID>",
       "type": "string"
     },
     {
       "key": "admin_password",
-      "value": "admin123",
+      "value": "<ADMIN_PASSWORD>",
       "type": "string"
     },
     {
       "key": "teacher_username",
-      "value": "alan@nexus.edu",
+      "value": "<TEACHER_EMAIL_OR_ID>",
       "type": "string"
     },
     {
       "key": "teacher_password",
-      "value": "teacher123",
+      "value": "<TEACHER_PASSWORD>",
       "type": "string"
     },
     {
       "key": "student_username",
-      "value": "CS2026-002",
+      "value": "<STUDENT_USER_ID>",
       "type": "string"
     },
     {
       "key": "student_password",
-      "value": "student123",
+      "value": "<STUDENT_PASSWORD>",
       "type": "string"
     },
     {
@@ -173,7 +173,7 @@
                 "login"
               ]
             },
-            "description": "Authenticates student by Unique Student ID (e.g. CS2026-002)."
+            "description": "Authenticates student by Unique Student ID."
           }
         },
         {

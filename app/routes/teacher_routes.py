@@ -2,7 +2,7 @@ from fastapi import APIRouter, Request, Form, UploadFile, File, HTTPException, s
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
 from app.templates_config import templates
 from app.database import (
-    get_db, UPLOAD_DIR, log_audit, notify_users,
+    get_db, get_read_db, UPLOAD_DIR, log_audit, notify_users,
     get_live_classes_for_course, get_department_by_name, get_all_departments,
     get_course_answer_sheet_submissions, evaluate_answer_sheet_submission,
     get_teacher_pending_answer_sheets, complete_answer_sheet_evaluation,
@@ -10,7 +10,8 @@ from app.database import (
     complete_mentoring_session, is_ans_writing_enabled_for_course,
     is_ans_writing_enabled_for_department
 )
-from app.auth import get_current_user
+from app.auth import get_current_user, ADMIN_ROLES
+from app.cache import analytics_cache
 from app.gemini_service import generate_ai_quiz
 import os
 import shutil
@@ -31,7 +32,7 @@ def require_teacher_or_admin(request: Request):
         raise HTTPException(status_code=303, headers={"Location": "/setup-account"})
     if user["role"] == "student":
         raise HTTPException(status_code=303, headers={"Location": "/student"})
-    if user["role"] not in ["teacher", "department_admin"]:
+    if user["role"] != "teacher" and user["role"] not in ADMIN_ROLES:
         raise HTTPException(status_code=403, detail="Only teachers or administrators can access this area.")
     return user
 
@@ -40,12 +41,13 @@ def require_teacher_or_admin(request: Request):
 async def teacher_dashboard(request: Request):
     """Teacher Studio - Central workspace for managing courses, content & quizzes."""
     user = require_teacher_or_admin(request)
+    is_admin_user = user["role"] in ADMIN_ROLES
     
-    with get_db() as conn:
+    with get_read_db() as conn:
         cursor = conn.cursor()
         
-        # If department admin, can view all courses; if teacher, strictly their assigned courses
-        if user["role"] == "department_admin":
+        # If admin, can view all courses; if teacher, strictly their assigned courses
+        if is_admin_user:
             cursor.execute("""
                 SELECT c.*, u.full_name as teacher_name,
                        (SELECT COUNT(*) FROM enrollments WHERE course_id = c.id) as enrolled_count,
@@ -71,7 +73,7 @@ async def teacher_dashboard(request: Request):
 
         # Student queries visible to teachers (filtered by department bucket)
         user_dept = user.get("department") or ""
-        if user["role"] == "department_admin" or not user_dept:
+        if is_admin_user or not user_dept:
             cursor.execute("""
                 SELECT * FROM support_queries 
                 WHERE visibility = 'teachers_and_admin' 
@@ -94,34 +96,67 @@ async def teacher_dashboard(request: Request):
         all_departments = get_all_departments()
 
         # Teacher live classes
-        cursor.execute("""
-            SELECT lc.*, c.title as course_title, c.code as course_code,
-                   (SELECT COUNT(*) FROM live_class_questions WHERE live_class_id = lc.id) as question_count
-            FROM live_classes lc
-            JOIN courses c ON lc.course_id = c.id
-            WHERE (lc.teacher_id = ? OR ? = 'department_admin')
-            ORDER BY lc.scheduled_at ASC
-        """, (user["id"], user["role"]))
+        if is_admin_user:
+            cursor.execute("""
+                SELECT lc.*, c.title as course_title, c.code as course_code,
+                       (SELECT COUNT(*) FROM live_class_questions WHERE live_class_id = lc.id) as question_count
+                FROM live_classes lc
+                JOIN courses c ON lc.course_id = c.id
+                ORDER BY lc.scheduled_at ASC
+                LIMIT 100
+            """)
+        else:
+            cursor.execute("""
+                SELECT lc.*, c.title as course_title, c.code as course_code,
+                       (SELECT COUNT(*) FROM live_class_questions WHERE live_class_id = lc.id) as question_count
+                FROM live_classes lc
+                JOIN courses c ON lc.course_id = c.id
+                WHERE lc.teacher_id = ?
+                ORDER BY lc.scheduled_at ASC
+                LIMIT 100
+            """, (user["id"],))
         teacher_live_classes = [dict(r) for r in cursor.fetchall()]
 
-        # Pending UPSC answer copy submissions for teacher's review
-        ans_writing_enabled = is_ans_writing_enabled_for_department(dept_info.get("name") if dept_info else user.get("department")) if user["role"] != "department_admin" else True
+        # Pending answer copy submissions for teacher's review
+        ans_writing_enabled = is_ans_writing_enabled_for_department(dept_info.get("name") if dept_info else user.get("department")) if not is_admin_user else True
         pending_answer_sheets = get_teacher_pending_answer_sheets(user["id"]) if ans_writing_enabled else []
 
         # 1-on-1 mentoring sessions assigned to or initiated by this teacher
         mentoring_sessions = get_teacher_mentoring_sessions(user["id"])
 
-        # List of students enrolled in this teacher's courses (for initiating 1-on-1 sessions & profile inspection)
-        cursor.execute("""
-            SELECT DISTINCT u.id, u.user_id, u.full_name, u.email, u.phone, u.avatar_url,
-                   u.school_name, u.guardian_name, u.district, u.state,
-                   c.id as course_id, c.title as course_title, c.code as course_code
-            FROM enrollments e
-            JOIN users u ON e.user_id = u.id
-            JOIN courses c ON e.course_id = c.id
-            WHERE c.teacher_id = ? OR ? = 'department_admin'
-            ORDER BY u.full_name ASC
-        """, (user["id"], user["role"]))
+        # Paginated/capped enrolled students list (prevents 7,000+ DOM node freeze in browser)
+        if is_admin_user:
+            cursor.execute("""
+                SELECT COUNT(DISTINCT e.user_id) FROM enrollments e JOIN courses c ON e.course_id = c.id WHERE c.status != 'deleted'
+            """)
+            total_enrolled_students = cursor.fetchone()[0]
+            cursor.execute("""
+                SELECT DISTINCT u.id, u.user_id, u.full_name, u.email, u.phone, u.avatar_url,
+                       u.school_name, u.guardian_name, u.district, u.state,
+                       c.id as course_id, c.title as course_title, c.code as course_code
+                FROM enrollments e
+                JOIN users u ON e.user_id = u.id
+                JOIN courses c ON e.course_id = c.id
+                WHERE c.status != 'deleted'
+                ORDER BY u.full_name ASC
+                LIMIT 60
+            """)
+        else:
+            cursor.execute("""
+                SELECT COUNT(DISTINCT e.user_id) FROM enrollments e JOIN courses c ON e.course_id = c.id WHERE c.teacher_id = ? AND c.status != 'deleted'
+            """, (user["id"],))
+            total_enrolled_students = cursor.fetchone()[0]
+            cursor.execute("""
+                SELECT DISTINCT u.id, u.user_id, u.full_name, u.email, u.phone, u.avatar_url,
+                       u.school_name, u.guardian_name, u.district, u.state,
+                       c.id as course_id, c.title as course_title, c.code as course_code
+                FROM enrollments e
+                JOIN users u ON e.user_id = u.id
+                JOIN courses c ON e.course_id = c.id
+                WHERE c.teacher_id = ? AND c.status != 'deleted'
+                ORDER BY u.full_name ASC
+                LIMIT 60
+            """, (user["id"],))
         enrolled_students = [dict(r) for r in cursor.fetchall()]
 
     return templates.TemplateResponse("teacher_dashboard.html", {
@@ -137,6 +172,7 @@ async def teacher_dashboard(request: Request):
         "ans_writing_enabled": ans_writing_enabled,
         "mentoring_sessions": mentoring_sessions,
         "enrolled_students": enrolled_students,
+        "total_enrolled_students": total_enrolled_students,
         "active_tab": "studio"
     })
 
@@ -146,11 +182,16 @@ def compute_teacher_analytics(user: dict, course_id: Optional[int] = None, date_
     from datetime import datetime, timedelta
     import json
 
-    with get_db() as conn:
+    cache_key = f"t_analytics:{user['id']}:{user['role']}:{course_id}:{date_range}:{(search or '').strip().lower()}"
+    cached = analytics_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    with get_read_db() as conn:
         cursor = conn.cursor()
         
         # 1. Fetch assigned courses for this teacher (or all courses if admin)
-        if user["role"] == "department_admin":
+        if user["role"] in ADMIN_ROLES:
             cursor.execute("""
                 SELECT c.*, u.full_name as teacher_name,
                        (SELECT COUNT(*) FROM enrollments WHERE course_id = c.id) as enrolled_count
@@ -420,16 +461,22 @@ def compute_teacher_analytics(user: dict, course_id: Optional[int] = None, date_
         avg_daily_engagement_mins = round(avg_time_per_student_mins / 7, 1)
         avg_weekly_engagement_hours = round(avg_time_per_student_mins / 60, 1)
 
-        video_lessons = [l for l in course_lessons if l["content_type"] == "youtube"]
-        total_video_slots = len(video_lessons) * max(1, total_enrolled)
-        completed_video_slots = sum(
-            1 for p in progress_data 
-            if p["is_completed"] and any(vl["lesson_id"] == p["lesson_id"] for vl in video_lessons)
-        )
+        # Precompute single-pass lesson completion & access counts for O(N) performance on 7,000+ students
+        lesson_completed_counts = {}
+        lesson_access_counts = {}
+        for p in progress_data:
+            lid = p["lesson_id"]
+            lesson_access_counts[lid] = lesson_access_counts.get(lid, 0) + 1
+            if p["is_completed"]:
+                lesson_completed_counts[lid] = lesson_completed_counts.get(lid, 0) + 1
+
+        video_lesson_ids = {l["lesson_id"] for l in course_lessons if l["content_type"] == "youtube"}
+        total_video_slots = len(video_lesson_ids) * max(1, total_enrolled)
+        completed_video_slots = sum(lesson_completed_counts.get(lid, 0) for lid in video_lesson_ids)
         video_completion_rate = round((completed_video_slots / max(1, total_video_slots)) * 100, 1) if total_video_slots else 0.0
         quiz_participation_rate = round((len(students_with_scores) / max(1, total_enrolled)) * 100, 1)
 
-        # Chapter-wise Engagement
+        # Chapter-wise Engagement (O(M) lookup using precomputed counts)
         cursor.execute(f"""
             SELECT m.id, m.title, m.course_id, c.title as course_title, c.code as course_code,
                    (SELECT COUNT(*) FROM lessons WHERE module_id = m.id) as lesson_count
@@ -439,17 +486,21 @@ def compute_teacher_analytics(user: dict, course_id: Optional[int] = None, date_
             ORDER BY m.position ASC
         """, active_ids)
         modules_list = [dict(r) for r in cursor.fetchall()]
+
+        mod_attempts_map = {}
+        for a in raw_attempts:
+            mt = a["module_title"]
+            mod_attempts_map.setdefault(mt, []).append(a["score_percent"])
+
         chapter_engagement = []
         for m in modules_list:
             mid = m["id"]
             mod_lesson_ids = [l["lesson_id"] for l in course_lessons if l["module_id"] == mid]
-            mod_completions = sum(
-                1 for p in progress_data if p["is_completed"] and p["lesson_id"] in mod_lesson_ids
-            )
+            mod_completions = sum(lesson_completed_counts.get(lid, 0) for lid in mod_lesson_ids)
             max_possible = len(mod_lesson_ids) * max(1, total_enrolled)
             comp_rate = round((mod_completions / max(1, max_possible)) * 100, 1) if max_possible else 0.0
 
-            mod_quiz_attempts = [a["score_percent"] for a in raw_attempts if a["module_title"] == m["title"]]
+            mod_quiz_attempts = mod_attempts_map.get(m["title"], [])
             mod_avg_score = round(sum(mod_quiz_attempts) / max(1, len(mod_quiz_attempts)), 1) if mod_quiz_attempts else None
 
             chapter_engagement.append({
@@ -461,12 +512,6 @@ def compute_teacher_analytics(user: dict, course_id: Optional[int] = None, date_
                 "completion_rate": comp_rate,
                 "avg_quiz_score": mod_avg_score
             })
-
-        # Most accessed topics & least accessed topics
-        lesson_access_counts = {}
-        for p in progress_data:
-            lid = p["lesson_id"]
-            lesson_access_counts[lid] = lesson_access_counts.get(lid, 0) + 1
 
         cursor.execute(f"""
             SELECT l.id, l.title, l.content_type, m.title as module_title, c.code as course_code
@@ -539,11 +584,15 @@ def compute_teacher_analytics(user: dict, course_id: Optional[int] = None, date_
         question_accuracy_list.sort(key=lambda x: x["accuracy"])
         most_difficult_questions = question_accuracy_list[:5]
 
-        # 7. Multi-Course Comparison Feature (Teacher Multi-Course Matrix)
+        # 7. Multi-Course Comparison Feature (O(N) grouped dict)
+        course_students_map = {}
+        for s in student_profiles:
+            course_students_map.setdefault(s.get("course_code"), []).append(s)
+
         course_comparison_matrix = []
         for c in assigned_courses:
             cid = c["id"]
-            c_students = [s for s in student_profiles if s.get("course_code") == c["code"]]
+            c_students = course_students_map.get(c["code"], [])
             c_enrolled = len(c_students)
             c_active = sum(1 for s in c_students if s["is_active"])
             c_live = course_live_map.get(cid, 0)
@@ -566,7 +615,7 @@ def compute_teacher_analytics(user: dict, course_id: Optional[int] = None, date_
                 "learning_hours": c_time_hours
             })
 
-        return {
+        result_payload = {
             "assigned_courses": assigned_courses,
             "selected_course_id": selected_course_id,
             "has_courses": True,
@@ -594,10 +643,11 @@ def compute_teacher_analytics(user: dict, course_id: Optional[int] = None, date_
                 "live_quiz_count": live_quiz_count,
                 "live_module_count": live_module_count
             },
-            "live_students": live_students,
+            "live_students": live_students[:100],
             "top_5_students": top_5_students,
             "bottom_5_students": bottom_5_students,
-            "all_students": student_profiles,
+            "all_students": student_profiles[:250],
+            "total_students_listed": len(student_profiles),
             "chapter_engagement": chapter_engagement,
             "most_accessed_topics": most_accessed_topics,
             "least_accessed_topics": least_accessed_topics,
@@ -605,6 +655,8 @@ def compute_teacher_analytics(user: dict, course_id: Optional[int] = None, date_
             "most_difficult_questions": most_difficult_questions,
             "course_comparison_matrix": course_comparison_matrix
         }
+        analytics_cache.set(cache_key, result_payload, ttl=20.0)
+        return result_payload
 
 
 @router.get("/teacher/dashboard", response_class=HTMLResponse)
@@ -729,7 +781,7 @@ async def edit_course(
         if not course:
             raise HTTPException(status_code=404, detail="Course not found")
 
-        if user["role"] != "department_admin" and course["teacher_id"] != user["id"]:
+        if user["role"] not in ADMIN_ROLES and course["teacher_id"] != user["id"]:
             raise HTTPException(status_code=403, detail="Permission denied")
 
         # Ensure course code is unique across other courses
@@ -758,7 +810,7 @@ async def edit_course(
         is_pub = 1 if status_val == "published" else (2 if status_val == "archived" else 0)
 
         new_teacher_id = course["teacher_id"]
-        if user["role"] == "department_admin" and teacher_id:
+        if user["role"] in ADMIN_ROLES and teacher_id:
             try:
                 candidate_id = int(teacher_id)
                 if candidate_id != course["teacher_id"]:
@@ -825,7 +877,7 @@ async def archive_course(request: Request, course_id: int):
         if not course:
             raise HTTPException(status_code=404, detail="Course not found")
 
-        if user["role"] != "department_admin" and course["teacher_id"] != user["id"]:
+        if user["role"] not in ADMIN_ROLES and course["teacher_id"] != user["id"]:
             raise HTTPException(status_code=403, detail="Permission denied")
 
         cursor.execute("UPDATE courses SET is_published = 2, status = 'archived', archived_at = CURRENT_TIMESTAMP WHERE id = ?", (course_id,))
@@ -849,7 +901,7 @@ async def unpublish_course(request: Request, course_id: int):
         if not course:
             raise HTTPException(status_code=404, detail="Course not found")
 
-        if user["role"] != "department_admin" and course["teacher_id"] != user["id"]:
+        if user["role"] not in ADMIN_ROLES and course["teacher_id"] != user["id"]:
             raise HTTPException(status_code=403, detail="Permission denied")
 
         cursor.execute("UPDATE courses SET is_published = 0, status = 'draft' WHERE id = ?", (course_id,))
@@ -871,7 +923,7 @@ async def delete_course(
         if not course:
             raise HTTPException(status_code=404, detail="Course not found")
 
-        if user["role"] != "department_admin" and course["teacher_id"] != user["id"]:
+        if user["role"] not in ADMIN_ROLES and course["teacher_id"] != user["id"]:
             raise HTTPException(status_code=403, detail="Permission denied")
 
         cursor.execute("SELECT user_id FROM enrollments WHERE course_id = ?", (course_id,))
@@ -917,7 +969,7 @@ async def course_editor(request: Request, course_id: int):
             raise HTTPException(status_code=404, detail="Course not found")
             
         # Verify ownership unless admin
-        if user["role"] != "department_admin" and course["teacher_id"] != user["id"]:
+        if user["role"] not in ADMIN_ROLES and course["teacher_id"] != user["id"]:
             raise HTTPException(status_code=403, detail="You do not have permission to edit this course.")
 
         # Get modules and lessons
@@ -999,7 +1051,7 @@ async def add_module(request: Request, course_id: int, title: str = Form(...), d
         course = cursor.fetchone()
         if not course:
             raise HTTPException(status_code=404, detail="Course not found")
-        if user["role"] != "department_admin" and course["teacher_id"] != user["id"]:
+        if user["role"] not in ADMIN_ROLES and course["teacher_id"] != user["id"]:
             raise HTTPException(status_code=403, detail="Permission denied")
 
         cursor.execute("SELECT MAX(position) FROM modules WHERE course_id = ?", (course_id,))
@@ -1025,7 +1077,7 @@ async def edit_module(
         m = cursor.fetchone()
         if not m:
             raise HTTPException(status_code=404, detail="Module not found")
-        if user["role"] != "department_admin" and m["teacher_id"] != user["id"]:
+        if user["role"] not in ADMIN_ROLES and m["teacher_id"] != user["id"]:
             raise HTTPException(status_code=403, detail="Permission denied")
 
         cursor.execute("UPDATE modules SET title = ?, description = ? WHERE id = ?", (title.strip(), description.strip() if description else "", module_id))
@@ -1041,7 +1093,7 @@ async def delete_module(request: Request, module_id: int):
         m = cursor.fetchone()
         if not m:
             raise HTTPException(status_code=404, detail="Module not found")
-        if user["role"] != "department_admin" and m["teacher_id"] != user["id"]:
+        if user["role"] not in ADMIN_ROLES and m["teacher_id"] != user["id"]:
             raise HTTPException(status_code=403, detail="Permission denied")
 
         cursor.execute("DELETE FROM modules WHERE id = ?", (module_id,))
@@ -1075,7 +1127,7 @@ async def edit_lesson(
         l = cursor.fetchone()
         if not l:
             raise HTTPException(status_code=404, detail="Lesson not found")
-        if user["role"] != "department_admin" and l["teacher_id"] != user["id"]:
+        if user["role"] not in ADMIN_ROLES and l["teacher_id"] != user["id"]:
             raise HTTPException(status_code=403, detail="Permission denied")
 
         final_val = content_value.strip() if content_value and content_value.strip() else l["content_value"]
@@ -1106,7 +1158,7 @@ async def delete_lesson(request: Request, lesson_id: int):
         l = cursor.fetchone()
         if not l:
             raise HTTPException(status_code=404, detail="Lesson not found")
-        if user["role"] != "department_admin" and l["teacher_id"] != user["id"]:
+        if user["role"] not in ADMIN_ROLES and l["teacher_id"] != user["id"]:
             raise HTTPException(status_code=403, detail="Permission denied")
 
         cursor.execute("DELETE FROM lessons WHERE id = ?", (lesson_id,))
@@ -1131,7 +1183,7 @@ async def edit_quiz_details(
         q = cursor.fetchone()
         if not q:
             raise HTTPException(status_code=404, detail="Quiz not found")
-        if user["role"] != "department_admin" and q["teacher_id"] != user["id"]:
+        if user["role"] not in ADMIN_ROLES and q["teacher_id"] != user["id"]:
             raise HTTPException(status_code=403, detail="Permission denied")
 
         cursor.execute("UPDATE lessons SET title = ?, duration_minutes = ? WHERE id = ?", (title.strip(), duration_minutes, q["lesson_id"]))
@@ -1160,7 +1212,7 @@ async def edit_quiz_question(
         c = cursor.fetchone()
         if not c:
             raise HTTPException(status_code=404, detail="Course not found")
-        if user["role"] != "department_admin" and c["teacher_id"] != user["id"]:
+        if user["role"] not in ADMIN_ROLES and c["teacher_id"] != user["id"]:
             raise HTTPException(status_code=403, detail="Permission denied")
 
         cursor.execute("""
@@ -1187,7 +1239,7 @@ async def delete_quiz_question(
         c = cursor.fetchone()
         if not c:
             raise HTTPException(status_code=404, detail="Course not found")
-        if user["role"] != "department_admin" and c["teacher_id"] != user["id"]:
+        if user["role"] not in ADMIN_ROLES and c["teacher_id"] != user["id"]:
             raise HTTPException(status_code=403, detail="Permission denied")
 
         cursor.execute("DELETE FROM quiz_questions WHERE id = ?", (question_id,))
@@ -2120,5 +2172,68 @@ async def api_complete_mentoring_session(
             )
 
     return JSONResponse({"status": "success", "message": "Mentoring session marked as completed."})
+
+
+@router.get("/api/teacher/enrolled-students")
+async def api_teacher_enrolled_students(
+    request: Request,
+    search: Optional[str] = None,
+    course_id: Optional[int] = None,
+    page: int = 1,
+    page_size: int = 50
+):
+    """High-scale paginated student roster API for Teacher Studio (supports 7,000+ students)."""
+    user = require_teacher_or_admin(request)
+    is_admin_user = user["role"] in ADMIN_ROLES
+    page = max(1, page)
+    page_size = min(200, max(10, page_size))
+    offset = (page - 1) * page_size
+
+    where_clauses = ["c.status != 'deleted'"]
+    params = []
+    if not is_admin_user:
+        where_clauses.append("c.teacher_id = ?")
+        params.append(user["id"])
+    if course_id:
+        where_clauses.append("c.id = ?")
+        params.append(course_id)
+    if search and search.strip():
+        q = f"%{search.strip()}%"
+        where_clauses.append("(u.full_name LIKE ? OR u.user_id LIKE ? OR u.email LIKE ? OR c.code LIKE ?)")
+        params.extend([q, q, q, q])
+
+    where_sql = " AND ".join(where_clauses)
+    with get_read_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute(f"""
+            SELECT COUNT(DISTINCT u.id || '-' || c.id)
+            FROM enrollments e
+            JOIN users u ON e.user_id = u.id
+            JOIN courses c ON e.course_id = c.id
+            WHERE {where_sql}
+        """, tuple(params))
+        total = cursor.fetchone()[0]
+
+        cursor.execute(f"""
+            SELECT DISTINCT u.id, u.user_id, u.full_name, u.email, u.phone, u.avatar_url,
+                   u.school_name, u.guardian_name, u.district, u.state,
+                   c.id as course_id, c.title as course_title, c.code as course_code
+            FROM enrollments e
+            JOIN users u ON e.user_id = u.id
+            JOIN courses c ON e.course_id = c.id
+            WHERE {where_sql}
+            ORDER BY u.full_name ASC
+            LIMIT ? OFFSET ?
+        """, tuple(params + [page_size, offset]))
+        rows = [dict(r) for r in cursor.fetchall()]
+
+    return JSONResponse({
+        "status": "success",
+        "page": page,
+        "page_size": page_size,
+        "total": total,
+        "total_pages": max(1, (total + page_size - 1) // page_size),
+        "students": rows
+    })
 
 

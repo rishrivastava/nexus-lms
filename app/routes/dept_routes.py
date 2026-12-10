@@ -2,7 +2,7 @@ from fastapi import APIRouter, Request, Form, UploadFile, File, HTTPException, s
 from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse, Response, JSONResponse
 from app.templates_config import templates
 from app.database import (
-    get_db, get_system_settings, update_system_settings, UPLOAD_DIR,
+    get_db, get_read_db, get_system_settings, update_system_settings, UPLOAD_DIR,
     log_audit, get_dashboard_permissions, update_dashboard_permissions,
     get_notification_settings, update_notification_settings, get_ai_usage_metrics,
     list_certificates, get_all_departments, create_department, assign_user_to_department,
@@ -11,7 +11,8 @@ from app.database import (
     get_teacher_departments, set_teacher_departments, get_available_courses_for_teacher,
     assign_teacher_to_course, get_all_answer_sheets_summary
 )
-from app.auth import get_current_user, hash_password
+from app.auth import get_current_user, hash_password, ADMIN_ROLES
+from app.cache import analytics_cache
 from app.utils import normalize_name, generate_unique_student_id
 import os
 import csv
@@ -36,8 +37,8 @@ def require_dept_admin_or_teacher(request: Request):
         raise HTTPException(status_code=303, headers={"Location": "/setup-account"})
     if user["role"] == "student":
         raise HTTPException(status_code=303, headers={"Location": "/student"})
-    if user["role"] not in ["department_admin", "teacher", "dashboard_viewer"]:
-        raise HTTPException(status_code=403, detail="Access reserved for Department Admins, Faculty, and Dashboard Viewers.")
+    if user["role"] not in ADMIN_ROLES and user["role"] not in ["teacher", "dashboard_viewer"]:
+        raise HTTPException(status_code=403, detail="Access reserved for Administrators, Faculty, and Dashboard Viewers.")
     return user
 
 def require_dept_admin(request: Request):
@@ -50,8 +51,8 @@ def require_dept_admin(request: Request):
         raise HTTPException(status_code=303, headers={"Location": "/student"})
     if user["role"] == "teacher":
         raise HTTPException(status_code=303, headers={"Location": "/teacher"})
-    if user["role"] != "department_admin":
-        raise HTTPException(status_code=403, detail="Access reserved exclusively for Department Head / Administrator.")
+    if user["role"] not in ADMIN_ROLES:
+        raise HTTPException(status_code=403, detail="Access reserved exclusively for Super Admin / Department Administrator.")
     return user
 
 def extract_field(row_dict: dict, *candidate_names) -> str:
@@ -179,11 +180,17 @@ async def department_dashboard(
     department: str = None,
     subject: str = None,
     tab: str = "overview",
-    date_range: str = "all"
+    date_range: str = "all",
+    page: int = 1,
+    page_size: int = 50,
+    search: str = None
 ):
     user = require_dept_admin_or_teacher(request)
+    page = max(1, page)
+    page_size = min(200, max(10, page_size))
+    offset = (page - 1) * page_size
     
-    with get_db() as conn:
+    with get_read_db() as conn:
         cursor = conn.cursor()
         
         # 1. Available departments / districts / schools for filter
@@ -626,6 +633,7 @@ async def department_dashboard(
                 JOIN users u ON e.user_id = u.id
                 WHERE e.course_id = ?
                 ORDER BY u.full_name ASC
+                LIMIT 50
             """, (c["id"], c["id"]))
             c["group_students"] = [dict(s) for s in cursor.fetchall()]
             course_breakdown.append(c)
@@ -663,7 +671,19 @@ async def department_dashboard(
         # Dedicated Answer Sheet Submissions Summary for Admin Monitoring
         answer_sheets_summary = get_all_answer_sheets_summary(department=selected_dept)
 
-        # Students Roster Table
+        # Paginated Students Roster Table (optimized for 7,000+ students)
+        search_sql = ""
+        search_params = []
+        if search and search.strip():
+            q = f"%{search.strip()}%"
+            search_sql = " AND (u.full_name LIKE ? OR u.user_id LIKE ? OR u.school_name LIKE ? OR u.district LIKE ? OR u.udise_code LIKE ?)"
+            search_params = [q, q, q, q, q]
+
+        count_query = f"SELECT COUNT(*) FROM users u WHERE u.role = 'student'{dept_filter_sql}{search_sql}"
+        cursor.execute(count_query, dept_filter_params + search_params)
+        student_total = cursor.fetchone()[0]
+        student_total_pages = max(1, (student_total + page_size - 1) // page_size)
+
         query = f"""
             SELECT 
                 u.id as user_id_int,
@@ -680,19 +700,17 @@ async def department_dashboard(
                 COALESCE(u.district, '') as district,
                 COALESCE(u.state, '') as state,
                 COALESCE(u.pincode, '') as pincode,
-                COUNT(DISTINCT CASE WHEN c_sub.is_published = 1 AND c_sub.status = 'published' AND c_sub.deleted_at IS NULL THEN e.course_id END) as enrolled_courses_count,
-                COUNT(DISTINCT CASE WHEN e.completed_at IS NOT NULL AND c_sub.is_published = 1 AND c_sub.status = 'published' AND c_sub.deleted_at IS NULL THEN e.course_id END) as completed_courses_count,
+                (SELECT COUNT(DISTINCT e2.course_id) FROM enrollments e2 JOIN courses c2 ON e2.course_id = c2.id WHERE e2.user_id = u.id AND c2.is_published = 1 AND c2.status = 'published' AND c2.deleted_at IS NULL) as enrolled_courses_count,
+                (SELECT COUNT(DISTINCT e2.course_id) FROM enrollments e2 JOIN courses c2 ON e2.course_id = c2.id WHERE e2.user_id = u.id AND e2.completed_at IS NOT NULL AND c2.is_published = 1 AND c2.status = 'published' AND c2.deleted_at IS NULL) as completed_courses_count,
                 (SELECT GROUP_CONCAT(c.code, ', ') FROM enrollments e2 JOIN courses c ON e2.course_id = c.id WHERE e2.user_id = u.id AND c.is_published = 1 AND c.status = 'published' AND c.deleted_at IS NULL) as assigned_course_codes,
                 (SELECT COUNT(*) FROM lesson_progress lp WHERE lp.user_id = u.id AND lp.is_completed = 1) as completed_lessons_count,
                 (SELECT COALESCE(AVG(qa.score_percent), 0) FROM quiz_attempts qa WHERE qa.user_id = u.id) as avg_quiz_score
             FROM users u
-            LEFT JOIN enrollments e ON u.id = e.user_id
-            LEFT JOIN courses c_sub ON e.course_id = c_sub.id
-            WHERE u.role = 'student'{dept_filter_sql}
-            GROUP BY u.id
+            WHERE u.role = 'student'{dept_filter_sql}{search_sql}
             ORDER BY u.user_id ASC
+            LIMIT ? OFFSET ?
         """
-        cursor.execute(query, dept_filter_params)
+        cursor.execute(query, dept_filter_params + search_params + [page_size, offset])
         student_rows = [dict(r) for r in cursor.fetchall()]
         for s in student_rows:
             s["avg_quiz_score"] = round(s["avg_quiz_score"], 1)
@@ -799,6 +817,11 @@ async def department_dashboard(
         "teachers": teachers_list,
         "dashboard_viewers": dashboard_viewers,
         "students": student_rows,
+        "student_page": page,
+        "student_page_size": page_size,
+        "student_total": student_total,
+        "student_total_pages": student_total_pages,
+        "student_search": search or "",
         "branding": branding,
         "dashboard_permissions": dashboard_permissions,
         "notification_settings": notification_settings,
@@ -1171,36 +1194,6 @@ async def generate_powerbi_key(request: Request):
     )
     
     return RedirectResponse(url="/department?tab=integrations&key_generated=1", status_code=303)
-
-@router.post("/department/firebase/settings")
-async def update_firebase_settings(request: Request):
-    """Updates Firebase Authentication configuration (API Key, Project ID, App ID, Auth Domain)."""
-    user = require_dept_admin(request)
-    form = await request.form()
-    
-    auth_enabled = "1" if form.get("firebase_auth_enabled") else "0"
-    api_key = form.get("firebase_api_key", "").strip()
-    auth_domain = form.get("firebase_auth_domain", "").strip()
-    project_id = form.get("firebase_project_id", "").strip()
-    app_id = form.get("firebase_app_id", "").strip()
-    
-    update_system_settings({
-        "firebase_auth_enabled": auth_enabled,
-        "firebase_api_key": api_key,
-        "firebase_auth_domain": auth_domain,
-        "firebase_project_id": project_id,
-        "firebase_app_id": app_id
-    })
-    
-    log_audit(
-        user["id"],
-        "UPDATE_FIREBASE_SETTINGS",
-        "system_settings",
-        "firebase_auth",
-        f"Admin updated Firebase Auth settings: Enabled={auth_enabled}, Project='{project_id}'"
-    )
-    
-    return RedirectResponse(url="/department?tab=integrations&firebase_saved=1", status_code=303)
 
 @router.post("/department/notifications/settings")
 async def update_notifications_settings_route(request: Request):
@@ -1656,20 +1649,15 @@ async def delete_all_students(request: Request):
     admin = require_dept_admin(request)
     with get_db() as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT id, user_id FROM users WHERE role = 'student'")
-        students = cursor.fetchall()
-        count = len(students)
+        cursor.execute("SELECT COUNT(*) FROM users WHERE role = 'student'")
+        count = cursor.fetchone()[0]
         if count > 0:
-            student_int_ids = [s["id"] for s in students]
-            student_str_ids = [s["user_id"] for s in students]
-            int_ph = ",".join("?" for _ in student_int_ids)
-            str_ph = ",".join("?" for _ in student_str_ids)
-            
-            cursor.execute(f"DELETE FROM enrollments WHERE user_id IN ({int_ph})", student_int_ids)
-            cursor.execute(f"DELETE FROM lesson_progress WHERE user_id IN ({int_ph})", student_int_ids)
-            cursor.execute(f"DELETE FROM quiz_attempts WHERE user_id IN ({int_ph})", student_int_ids)
-            cursor.execute(f"DELETE FROM certificates WHERE student_id IN ({int_ph})", student_int_ids)
-            cursor.execute(f"DELETE FROM support_queries WHERE user_id IN ({str_ph})", student_str_ids)
+            cursor.execute("DELETE FROM enrollments WHERE user_id IN (SELECT id FROM users WHERE role = 'student')")
+            cursor.execute("DELETE FROM lesson_progress WHERE user_id IN (SELECT id FROM users WHERE role = 'student')")
+            cursor.execute("DELETE FROM quiz_attempts WHERE user_id IN (SELECT id FROM users WHERE role = 'student')")
+            cursor.execute("DELETE FROM certificates WHERE student_id IN (SELECT id FROM users WHERE role = 'student')")
+            cursor.execute("DELETE FROM answer_sheet_submissions WHERE user_id IN (SELECT id FROM users WHERE role = 'student')")
+            cursor.execute("DELETE FROM support_queries WHERE user_id IN (SELECT user_id FROM users WHERE role = 'student')")
             cursor.execute("DELETE FROM student_conflicts")
             cursor.execute("DELETE FROM users WHERE role = 'student'")
             
@@ -1742,7 +1730,7 @@ async def update_permissions_route(request: Request):
         for k in keys:
             is_en = 1 if form_data.get(f"enable_{k}") == "1" else 0
             roles_list = form_data.getlist(f"roles_{k}")
-            allowed_roles = ",".join(roles_list) if roles_list else "department_admin"
+            allowed_roles = ",".join(roles_list) if roles_list else "super_admin,department_admin"
             cursor.execute("""
                 UPDATE dashboard_permissions
                 SET is_enabled = ?, allowed_roles = ?
@@ -2128,5 +2116,62 @@ async def get_student_profile_modal(request: Request, student_id: int):
             "quiz_attempts": quiz_attempts,
             "answer_sheets": answer_sheets
         })
+
+
+@router.get("/api/department/students")
+async def api_department_students_paginated(
+    request: Request,
+    page: int = 1,
+    page_size: int = 50,
+    search: str = None,
+    department: str = None
+):
+    """High-scale paginated student directory endpoint supporting 7,000+ students."""
+    require_dept_admin_or_teacher(request)
+    page = max(1, page)
+    page_size = min(200, max(10, page_size))
+    offset = (page - 1) * page_size
+
+    where_clauses = ["u.role = 'student'"]
+    params = []
+    if department and department != "all":
+        where_clauses.append("(u.department = ? OR u.district = ? OR u.school_name = ?)")
+        params.extend([department, department, department])
+    if search and search.strip():
+        q = f"%{search.strip()}%"
+        where_clauses.append("(u.full_name LIKE ? OR u.user_id LIKE ? OR u.school_name LIKE ? OR u.district LIKE ? OR u.udise_code LIKE ? OR u.email LIKE ?)")
+        params.extend([q, q, q, q, q, q])
+
+    where_sql = " AND ".join(where_clauses)
+    with get_read_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute(f"SELECT COUNT(*) FROM users u WHERE {where_sql}", tuple(params))
+        total = cursor.fetchone()[0]
+
+        cursor.execute(f"""
+            SELECT u.id as user_id_int, u.user_id, u.full_name, u.department, u.email,
+                   u.must_change_password, u.last_active_at,
+                   COALESCE(u.guardian_name, '') as guardian_name,
+                   COALESCE(u.school_name, '') as school_name,
+                   COALESCE(u.udise_code, '') as udise_code,
+                   COALESCE(u.district, '') as district,
+                   COALESCE(u.state, '') as state,
+                   (SELECT GROUP_CONCAT(c.code, ', ') FROM enrollments e2 JOIN courses c ON e2.course_id = c.id WHERE e2.user_id = u.id AND c.is_published = 1 AND c.status = 'published' AND c.deleted_at IS NULL) as assigned_course_codes
+            FROM users u
+            WHERE {where_sql}
+            ORDER BY u.user_id ASC
+            LIMIT ? OFFSET ?
+        """, tuple(params + [page_size, offset]))
+        rows = [dict(r) for r in cursor.fetchall()]
+
+    return JSONResponse({
+        "status": "success",
+        "page": page,
+        "page_size": page_size,
+        "total": total,
+        "total_pages": max(1, (total + page_size - 1) // page_size),
+        "students": rows
+    })
+
 
 

@@ -344,8 +344,9 @@
                     Learners enrolled in your assigned classes. Inspect detailed student profiles, academic history, and uploaded answer sheets.
                 </p>
             </div>
+            {% set st_count = total_enrolled_students if total_enrolled_students is defined else enrolled_students|length %}
             <span class="inline-flex items-center space-x-1.5 px-3 py-1 rounded-full bg-indigo-50 text-indigo-700 font-bold text-xs">
-                <span>{{ enrolled_students|length }} Enrolled Student{{ 's' if enrolled_students|length != 1 else '' }}</span>
+                <span>{{ st_count }} Enrolled Student{{ 's' if st_count != 1 else '' }}</span>
             </span>
         </div>
 

@@ -1,10 +1,11 @@
 from fastapi import APIRouter, Request, HTTPException, Header, Query
 from fastapi.responses import JSONResponse
 from app.database import (
-    get_db, get_system_settings, update_system_settings,
+    get_db, get_read_db, get_system_settings, update_system_settings,
     get_user_notifications, mark_notification_read, mark_all_notifications_read
 )
-from app.auth import get_current_user
+from app.auth import get_current_user, ADMIN_ROLES
+from app.cache import record_heartbeat
 from datetime import datetime
 import time
 
@@ -18,16 +19,13 @@ router = APIRouter()
 async def activity_heartbeat(request: Request):
     """
     Called periodically (e.g. every 60s) by active student/user browser sessions.
-    Maintains real-time live activity tracking based on authentic user engagement.
+    Buffered in memory and batch-flushed every 5s to support 2,000-3,000 concurrent users.
     """
-    user = get_current_user(request)
+    user = get_current_user(request, include_courses=False)
     if not user:
         return JSONResponse({"status": "unauthenticated"}, status_code=200)
 
-    with get_db() as conn:
-        cursor = conn.cursor()
-        cursor.execute("UPDATE users SET last_active_at = CURRENT_TIMESTAMP WHERE id = ?", (user["id"],))
-
+    record_heartbeat(user["id"])
     return JSONResponse({"status": "active", "timestamp": int(time.time())})
 
 # ==========================================
@@ -36,7 +34,7 @@ async def activity_heartbeat(request: Request):
 
 @router.get("/api/notifications")
 async def fetch_user_notifications(request: Request):
-    user = get_current_user(request)
+    user = get_current_user(request, include_courses=False)
     if not user:
         return JSONResponse({"unread_count": 0, "notifications": []})
 
@@ -332,7 +330,7 @@ async def create_query(request: Request):
         ))
 
         # Collect Admin IDs
-        cursor.execute("SELECT id FROM users WHERE role = 'department_admin'")
+        cursor.execute("SELECT id FROM users WHERE role IN ('super_admin', 'department_admin')")
         admin_ids = [a["id"] for a in cursor.fetchall()]
 
         # If student query, collect course teacher ID
@@ -388,11 +386,11 @@ async def create_query(request: Request):
 @router.get("/api/queries/my")
 async def get_my_queries(request: Request):
     """Returns queries raised by the logged in student or teacher."""
-    user = get_current_user(request)
+    user = get_current_user(request, include_courses=False)
     if not user:
         raise HTTPException(status_code=401, detail="Unauthorized")
 
-    with get_db() as conn:
+    with get_read_db() as conn:
         cursor = conn.cursor()
         cursor.execute("""
             SELECT * FROM support_queries 
@@ -412,16 +410,16 @@ async def get_queries_feed(request: Request, status_filter: str = Query("all")):
       - Teacher: Sees ONLY student queries (visibility == 'teachers_and_admin') and their own.
       - Student: Sees ONLY their own.
     """
-    user = get_current_user(request)
+    user = get_current_user(request, include_courses=False)
     if not user:
         raise HTTPException(status_code=401, detail="Unauthorized")
 
-    with get_db() as conn:
+    with get_read_db() as conn:
         cursor = conn.cursor()
         query_sql = "SELECT * FROM support_queries WHERE "
         params = []
 
-        if user["role"] == "department_admin":
+        if user["role"] in ADMIN_ROLES:
             query_sql += "1=1 "
         elif user["role"] == "teacher":
             query_sql += "(visibility = 'teachers_and_admin' OR user_id = ?) "
@@ -445,8 +443,8 @@ async def reply_to_query(request: Request):
     """
     Allows Admin to reply to any query, and Teachers to reply to student queries.
     """
-    user = get_current_user(request)
-    if not user or user["role"] not in ["department_admin", "teacher"]:
+    user = get_current_user(request, include_courses=False)
+    if not user or (user["role"] not in ADMIN_ROLES and user["role"] != "teacher"):
         raise HTTPException(status_code=403, detail="Unauthorized to reply to queries.")
 
     try:
@@ -508,9 +506,9 @@ async def reply_to_query(request: Request):
 @router.post("/api/gemini/save-settings")
 async def save_gemini_settings(request: Request):
     """Saves Mylo AI configuration, student access policies, and quiz explanation permissions."""
-    user = get_current_user(request)
-    if not user or user["role"] != "department_admin":
-        raise HTTPException(status_code=403, detail="Only Department Admin can configure Mylo AI.")
+    user = get_current_user(request, include_courses=False)
+    if not user or user["role"] not in ADMIN_ROLES:
+        raise HTTPException(status_code=403, detail="Only Administrator can configure Mylo AI.")
 
     try:
         body = await request.json()
@@ -586,8 +584,8 @@ async def save_gemini_settings(request: Request):
 @router.get("/api/mylo/usage-metrics")
 async def get_mylo_usage_api(request: Request):
     """Returns real-time Mylo AI usage, breakdowns, and cost expenditure metrics."""
-    user = get_current_user(request)
-    if not user or user["role"] != "department_admin":
+    user = get_current_user(request, include_courses=False)
+    if not user or user["role"] not in ADMIN_ROLES:
         raise HTTPException(status_code=403, detail="Unauthorized")
 
     from app.database import get_ai_usage_metrics
@@ -600,8 +598,8 @@ get_mylo_usage_metrics = get_mylo_usage_api
 @router.post("/api/gemini/test")
 async def test_gemini(request: Request):
     """Tests Mylo AI connection with provided or saved API key."""
-    user = get_current_user(request)
-    if not user or user["role"] != "department_admin":
+    user = get_current_user(request, include_courses=False)
+    if not user or user["role"] not in ADMIN_ROLES:
         raise HTTPException(status_code=403, detail="Unauthorized.")
 
     try:

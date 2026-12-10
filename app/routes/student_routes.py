@@ -3,6 +3,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
 from app.templates_config import templates
 from app.database import (
     get_db,
+    get_read_db,
     notify_users,
     get_live_classes_for_course,
     get_live_class_by_id,
@@ -16,7 +17,8 @@ from app.database import (
     student_confirm_mentoring_schedule,
     is_ans_writing_enabled_for_course
 )
-from app.auth import get_current_user
+from app.auth import get_current_user, ADMIN_ROLES
+from app.cache import record_heartbeat
 from app.utils import extract_youtube_id
 from app.gemini_service import explain_quiz_mistake
 from typing import Optional
@@ -34,7 +36,7 @@ def get_student_user(request: Request):
         raise HTTPException(status_code=303, headers={"Location": "/setup-account"})
     if user["role"] == "teacher":
         raise HTTPException(status_code=303, headers={"Location": "/teacher"})
-    if user["role"] in ["department_admin", "dashboard_viewer"]:
+    if user["role"] in ADMIN_ROLES or user["role"] == "dashboard_viewer":
         raise HTTPException(status_code=303, headers={"Location": "/department"})
     if user["role"] != "student":
         raise HTTPException(status_code=303, headers={"Location": "/login"})
@@ -50,7 +52,7 @@ async def student_dashboard(request: Request):
     # Role Enforcement: Strictly isolate student portal from faculty and admin roles
     if user["role"] == "teacher":
         return RedirectResponse(url="/teacher", status_code=303)
-    if user["role"] in ["department_admin", "dashboard_viewer"]:
+    if user["role"] in ADMIN_ROLES or user["role"] == "dashboard_viewer":
         return RedirectResponse(url="/department", status_code=303)
     if user["role"] != "student":
         return RedirectResponse(url="/login", status_code=303)
@@ -65,9 +67,10 @@ async def student_dashboard(request: Request):
             "welcome_message": f"Welcome to the {dept_name} Learning Portal."
         }
 
-    with get_db() as conn:
+    record_heartbeat(user["id"])
+
+    with get_read_db() as conn:
         cursor = conn.cursor()
-        cursor.execute("UPDATE users SET last_active_at = CURRENT_TIMESTAMP WHERE id = ?", (user["id"],))
         
         # Fetch all active published courses the student is enrolled in
         cursor.execute("""
@@ -130,9 +133,10 @@ async def course_player(request: Request, course_id: int, lesson_id: int = None)
     if not user:
         return RedirectResponse(url="/login", status_code=303)
 
-    with get_db() as conn:
+    record_heartbeat(user["id"])
+
+    with get_read_db() as conn:
         cursor = conn.cursor()
-        cursor.execute("UPDATE users SET last_active_at = CURRENT_TIMESTAMP WHERE id = ?", (user["id"],))
         
         # Check course and enrollment - ensure active published and not deleted
         cursor.execute("""
@@ -144,9 +148,6 @@ async def course_player(request: Request, course_id: int, lesson_id: int = None)
         course = cursor.fetchone()
         if not course:
             raise HTTPException(status_code=404, detail="Course not found or has been removed from LMS")
-
-        # Update user's last_active_at timestamp
-        cursor.execute("UPDATE users SET last_active_at = CURRENT_TIMESTAMP WHERE id = ?", (user["id"],))
 
         # Enforce strict assignment: Students can only access courses explicitly assigned to them
         if user["role"] == "student":
@@ -308,7 +309,7 @@ async def mark_lesson_complete(request: Request, lesson_id: int):
                 c_title = c_row[0] if c_row else "Course"
 
                 # Notify Admins: Student completed 100%, certificate generation is pending approval
-                cursor.execute("SELECT id FROM users WHERE role = 'department_admin'")
+                cursor.execute("SELECT id FROM users WHERE role IN ('super_admin', 'department_admin')")
                 admin_ids = [r[0] for r in cursor.fetchall()]
                 if admin_ids:
                     notify_users(
@@ -480,7 +481,7 @@ async def submit_quiz(request: Request, quiz_id: int):
                     c_row = cursor.fetchone()
                     c_title = c_row[0] if c_row else "Course"
 
-                    cursor.execute("SELECT id FROM users WHERE role = 'department_admin'")
+                    cursor.execute("SELECT id FROM users WHERE role IN ('super_admin', 'department_admin')")
                     admin_ids = [r[0] for r in cursor.fetchall()]
                     if admin_ids:
                         notify_users(
@@ -767,7 +768,7 @@ async def api_student_mentoring_request(
     # Notify all Administrators
     with get_db() as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT id FROM users WHERE role = 'department_admin'")
+        cursor.execute("SELECT id FROM users WHERE role IN ('super_admin', 'department_admin')")
         admin_ids = [r[0] for r in cursor.fetchall()]
         if admin_ids:
             notify_users(

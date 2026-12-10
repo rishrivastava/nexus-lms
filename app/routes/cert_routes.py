@@ -143,8 +143,8 @@ async def student_course_certificate(request: Request, course_id: int):
 # ===================================================================
 
 def require_admin(request: Request):
-    user = get_current_user(request)
-    if not user or user.get("role") != "department_admin":
+    user = get_current_user(request, include_courses=False)
+    if not user or user.get("role") not in ("super_admin", "department_admin"):
         raise HTTPException(status_code=403, detail="Administrative access required")
     return user
 
