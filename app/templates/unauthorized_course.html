@@ -16,10 +16,17 @@
         <div class="flex items-start space-x-3 text-amber-800 text-xs">
             <i class="fa-solid fa-circle-exclamation text-amber-500 mt-0.5 text-sm"></i>
             <div>
+                {% if pending_approval %}
+                <p class="font-bold">Waiting for Approval</p>
+                <p class="text-slate-600 mt-1">
+                    Your self-registered student account is currently waiting for Administrator approval. You can view courses and access content as soon as an administrator approves your registration.
+                </p>
+                {% else %}
                 <p class="font-bold">Access Restricted: You are not enrolled in this course.</p>
                 <p class="text-slate-600 mt-1">
                     Your account has not been assigned to this course group. Only courses assigned by your teacher, school, or department administrator can be accessed.
                 </p>
+                {% endif %}
             </div>
         </div>
 

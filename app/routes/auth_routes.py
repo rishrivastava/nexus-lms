@@ -4,7 +4,7 @@ from app.templates_config import templates
 from app.database import (
     get_db, get_read_db, UPLOAD_DIR, update_system_settings, log_audit,
     get_teacher_departments, get_teacher_all_answer_sheets,
-    get_courses_for_state, get_state_config
+    get_courses_for_state, get_state_config, notify_users
 )
 from app.auth import (
     verify_password, hash_password, create_access_token, get_current_user,
@@ -129,13 +129,14 @@ async def student_signup_action(
     phone: str = Form(""),
     guardian_name: str = Form(""),
     school_name: str = Form(""),
+    udise_code: str = Form(""),
     district: str = Form("")
 ):
     """
     Registers a STUDENT account exclusively:
       - Selects Indian State -> only courses mapped to that state are eligible.
-      - If 'unlisted' ("My course is not listed") is selected -> student enters Global Pool (0 enrollments)
-        and becomes visible to Super Admin as unassigned.
+      - UDISE No. is optional and may be left blank.
+      - All self-signups enter 'pending' approval_status until approved by Admin before seeing courses/content.
     """
     clean_name = full_name.strip()
     clean_email = email.strip().lower()
@@ -144,6 +145,7 @@ async def student_signup_action(
     clean_phone = phone.strip()
     clean_guardian = guardian_name.strip()
     clean_school = school_name.strip()
+    clean_udise = udise_code.strip()
     clean_district = district.strip()
 
     form_data = {
@@ -154,6 +156,7 @@ async def student_signup_action(
         "phone": clean_phone,
         "guardian_name": clean_guardian,
         "school_name": clean_school,
+        "udise_code": clean_udise,
         "district": clean_district
     }
 
@@ -195,6 +198,7 @@ async def student_signup_action(
             return _err("An account with this email address already exists. Please sign in.")
 
         dept_name = "Global Pool"
+        requested_course_title = None
         if selected_course_int is not None:
             # Verify course is published AND explicitly mapped to selected state
             cursor.execute("""
@@ -209,40 +213,57 @@ async def student_signup_action(
             if not course_row:
                 return _err(f"Selected course is not available for {clean_state}. Choose an eligible course or select 'My course is not listed'.")
             dept_name = course_row["department"] or "Global Pool"
+            requested_course_title = course_row["title"]
 
         new_uid = generate_unique_student_id(cursor)
         cursor.execute("""
             INSERT INTO users (
                 user_id, full_name, department, email, password_hash, role,
-                must_change_password, guardian_name, school_name, district, state, phone,
+                must_change_password, guardian_name, school_name, udise_code, district, state, phone,
                 normalized_name, normalized_guardian, signup_course_unlisted,
+                approval_status, requested_course_id,
                 last_active_at, created_at
-            ) VALUES (?, ?, ?, ?, ?, 'student', 0, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            ) VALUES (?, ?, ?, ?, ?, 'student', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
         """, (
             new_uid, clean_name, dept_name, clean_email, pwd_hash,
-            clean_guardian, clean_school, clean_district, clean_state, clean_phone,
+            clean_guardian, clean_school, clean_udise, clean_district, clean_state, clean_phone,
             normalize_name(clean_name), normalize_name(clean_guardian),
-            1 if is_unlisted else 0
+            1 if is_unlisted else 0, selected_course_int
         ))
         new_student_int_id = cursor.lastrowid
 
+        # Do NOT enroll until Admin approves; log & notify admins instead
         if selected_course_int is not None:
-            cursor.execute("INSERT OR IGNORE INTO enrollments (user_id, course_id) VALUES (?, ?)", (new_student_int_id, selected_course_int))
             log_audit(
                 new_student_int_id,
-                "STUDENT_SELF_SIGNUP",
+                "STUDENT_SELF_SIGNUP_PENDING",
                 "users",
                 new_uid,
-                f"Student '{clean_name}' signed up in state '{clean_state}' and enrolled in course #{selected_course_int}",
+                f"Student '{clean_name}' signed up in state '{clean_state}' requesting course #{selected_course_int} (waiting for admin approval)",
                 conn=conn
             )
+            admin_msg = f"Student {clean_name} ({new_uid}) from {clean_state} signed up for '{requested_course_title}' and is waiting for approval."
         else:
             log_audit(
                 new_student_int_id,
-                "STUDENT_SELF_SIGNUP_GLOBAL_POOL",
+                "STUDENT_SELF_SIGNUP_GLOBAL_POOL_PENDING",
                 "users",
                 new_uid,
-                f"Student '{clean_name}' signed up in state '{clean_state}' with 'My course is not listed' (Global Pool)",
+                f"Student '{clean_name}' signed up in state '{clean_state}' with 'My course is not listed' (waiting for admin approval)",
+                conn=conn
+            )
+            admin_msg = f"Student {clean_name} ({new_uid}) from {clean_state} signed up ('My course is not listed' - Global Pool) and is waiting for approval."
+
+        cursor.execute("SELECT id FROM users WHERE role IN ('super_admin', 'department_admin')")
+        admin_ids = [r[0] for r in cursor.fetchall()]
+        if admin_ids:
+            notify_users(
+                admin_ids,
+                f"New Student Waiting for Approval: {clean_name}",
+                admin_msg,
+                link="/department?tab=students&approval_filter=pending",
+                category="account",
+                event_type="student_signup_pending",
                 conn=conn
             )
 
@@ -333,47 +354,54 @@ async def view_profile(request: Request):
         # Student specific profile data
         enrolled_courses = []
         quiz_history = []
+        requested_course = None
         teacher_courses = []
         teacher_stats = {}
 
         if user["role"] == "student":
-            cursor.execute("""
-                SELECT c.id, c.title, c.code, c.department, e.enrolled_at, e.completed_at,
-                       (SELECT COUNT(*) FROM lessons l JOIN modules m ON l.module_id = m.id WHERE m.course_id = c.id) as total_lessons,
-                       (SELECT COUNT(*) FROM lesson_progress lp 
-                        JOIN lessons l ON lp.lesson_id = l.id 
-                        JOIN modules m ON l.module_id = m.id 
-                        WHERE m.course_id = c.id AND lp.user_id = ? AND lp.is_completed = 1) as completed_lessons
-                FROM enrollments e
-                JOIN courses c ON e.course_id = c.id
-                WHERE e.user_id = ?
-                  AND c.is_published = 1
-                  AND c.status = 'published'
-                  AND c.deleted_at IS NULL
-                ORDER BY e.enrolled_at DESC
-            """, (user["id"], user["id"]))
-            for r in cursor.fetchall():
-                c = dict(r)
-                tot = c["total_lessons"]
-                comp = c["completed_lessons"]
-                c["progress_percent"] = round((comp / tot * 100) if tot > 0 else 0)
-                enrolled_courses.append(c)
+            if user.get("is_approved", True):
+                cursor.execute("""
+                    SELECT c.id, c.title, c.code, c.department, e.enrolled_at, e.completed_at,
+                           (SELECT COUNT(*) FROM lessons l JOIN modules m ON l.module_id = m.id WHERE m.course_id = c.id) as total_lessons,
+                           (SELECT COUNT(*) FROM lesson_progress lp 
+                            JOIN lessons l ON lp.lesson_id = l.id 
+                            JOIN modules m ON l.module_id = m.id 
+                            WHERE m.course_id = c.id AND lp.user_id = ? AND lp.is_completed = 1) as completed_lessons
+                    FROM enrollments e
+                    JOIN courses c ON e.course_id = c.id
+                    WHERE e.user_id = ?
+                      AND c.is_published = 1
+                      AND c.status = 'published'
+                      AND c.deleted_at IS NULL
+                    ORDER BY e.enrolled_at DESC
+                """, (user["id"], user["id"]))
+                for r in cursor.fetchall():
+                    c = dict(r)
+                    tot = c["total_lessons"]
+                    comp = c["completed_lessons"]
+                    c["progress_percent"] = round((comp / tot * 100) if tot > 0 else 0)
+                    enrolled_courses.append(c)
 
-            cursor.execute("""
-                SELECT qa.*, q.passing_score, l.title as lesson_title, c.title as course_title, c.code as course_code
-                FROM quiz_attempts qa
-                JOIN quizzes q ON qa.quiz_id = q.id
-                JOIN lessons l ON q.lesson_id = l.id
-                JOIN modules m ON l.module_id = m.id
-                JOIN courses c ON m.course_id = c.id
-                WHERE qa.user_id = ?
-                  AND c.is_published = 1
-                  AND c.status = 'published'
-                  AND c.deleted_at IS NULL
-                ORDER BY qa.attempted_at DESC
-                LIMIT 20
-            """, (user["id"],))
-            quiz_history = [dict(q) for q in cursor.fetchall()]
+                cursor.execute("""
+                    SELECT qa.*, q.passing_score, l.title as lesson_title, c.title as course_title, c.code as course_code
+                    FROM quiz_attempts qa
+                    JOIN quizzes q ON qa.quiz_id = q.id
+                    JOIN lessons l ON q.lesson_id = l.id
+                    JOIN modules m ON l.module_id = m.id
+                    JOIN courses c ON m.course_id = c.id
+                    WHERE qa.user_id = ?
+                      AND c.is_published = 1
+                      AND c.status = 'published'
+                      AND c.deleted_at IS NULL
+                    ORDER BY qa.attempted_at DESC
+                    LIMIT 20
+                """, (user["id"],))
+                quiz_history = [dict(q) for q in cursor.fetchall()]
+            elif user.get("requested_course_id"):
+                cursor.execute("SELECT id, title, code FROM courses WHERE id = ? AND status != 'deleted'", (user["requested_course_id"],))
+                rc = cursor.fetchone()
+                if rc:
+                    requested_course = dict(rc)
 
         elif user["role"] == "teacher":
             cursor.execute("""
@@ -405,6 +433,7 @@ async def view_profile(request: Request):
         "user": user,
         "enrolled_courses": enrolled_courses,
         "quiz_history": quiz_history,
+        "requested_course": requested_course,
         "teacher_courses": teacher_courses,
         "teacher_stats": teacher_stats,
         "teacher_departments_list": teacher_departments_list if user["role"] == "teacher" else [],
@@ -420,6 +449,7 @@ async def update_profile(
     designation: str = Form(None),
     department: str = Form(None),
     school_name: str = Form(None),
+    udise_code: str = Form(None),
     email: str = Form(None),
     phone: str = Form(None),
     guardian_name: str = Form(None),
@@ -444,6 +474,7 @@ async def update_profile(
     if user["role"] not in ADMIN_ROLES:
         clean_dept = user.get("department", "")
     clean_school = school_name.strip() if isinstance(school_name, str) and school_name.strip() else user.get("school_name", "")
+    clean_udise = udise_code.strip() if isinstance(udise_code, str) else (user.get("udise_code") or "")
     clean_phone = phone.strip() if isinstance(phone, str) and phone.strip() else (user.get("phone") or "")
     clean_guardian = guardian_name.strip() if isinstance(guardian_name, str) and guardian_name.strip() else (user.get("guardian_name") or "")
     clean_block = block.strip() if isinstance(block, str) and block.strip() else (user.get("block") or "")
@@ -469,16 +500,16 @@ async def update_profile(
     with get_db() as conn:
         cursor = conn.cursor()
 
-        # Update all profile fields
+        # Update all profile fields (UDISE code is optional and can be left blank)
         cursor.execute("""
             UPDATE users 
-            SET full_name = ?, designation = ?, department = ?, school_name = ?,
+            SET full_name = ?, designation = ?, department = ?, school_name = ?, udise_code = ?,
                 phone = ?, guardian_name = ?, block = ?, district = ?, state = ?,
                 pincode = ?, bio = ?, avatar_url = ?,
                 normalized_name = ?, normalized_guardian = ?
             WHERE id = ?
         """, (
-            clean_name, clean_desig, clean_dept, clean_school,
+            clean_name, clean_desig, clean_dept, clean_school, clean_udise,
             clean_phone, clean_guardian, clean_block, clean_district, clean_state,
             clean_pincode, clean_bio, final_avatar,
             normalize_name(clean_name), normalize_name(clean_guardian),

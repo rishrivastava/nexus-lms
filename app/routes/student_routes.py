@@ -42,6 +42,16 @@ def get_student_user(request: Request):
         raise HTTPException(status_code=303, headers={"Location": "/login"})
     return user
 
+
+def _require_approved_student(user: dict):
+    """Prevents unapproved self-registered students from accessing courses, lessons, quizzes, live sessions, or uploads."""
+    if user and user.get("role") == "student" and not user.get("is_approved", True):
+        raise HTTPException(
+            status_code=403,
+            detail="Your account is waiting for administrator approval before you can view courses or access content."
+        )
+
+
 @router.get("/student", response_class=HTMLResponse)
 async def student_dashboard(request: Request):
     user = get_current_user(request)
@@ -69,59 +79,71 @@ async def student_dashboard(request: Request):
 
     record_heartbeat(user["id"])
 
+    courses = []
+    upcoming_live_classes = []
+    mentoring_sessions = []
+    requested_course = None
+
     with get_read_db() as conn:
         cursor = conn.cursor()
-        
-        # Fetch all active published courses the student is enrolled in
-        cursor.execute("""
-            SELECT c.id, c.title, c.code, c.department, c.description, c.thumbnail_url,
-                   u.full_name as teacher_name,
-                   (SELECT COUNT(*) FROM lessons l JOIN modules m ON l.module_id = m.id WHERE m.course_id = c.id) as total_lessons,
-                   (SELECT COUNT(*) FROM lesson_progress lp 
-                    JOIN lessons l ON lp.lesson_id = l.id 
-                    JOIN modules m ON l.module_id = m.id 
-                    WHERE m.course_id = c.id AND lp.user_id = ? AND lp.is_completed = 1) as completed_lessons,
-                   (SELECT certificate_id FROM certificates cert WHERE cert.student_id = ? AND cert.course_id = c.id AND cert.status != 'revoked' LIMIT 1) as certificate_id
-            FROM enrollments e
-            JOIN courses c ON e.course_id = c.id
-            JOIN users u ON c.teacher_id = u.id
-            WHERE e.user_id = ? 
-              AND c.is_published = 1 
-              AND c.status = 'published' 
-              AND c.deleted_at IS NULL
-            ORDER BY e.enrolled_at DESC
-        """, (user["id"], user["id"], user["id"]))
-        
-        courses_raw = cursor.fetchall()
-        courses = []
-        for cr in courses_raw:
-            c = dict(cr)
-            tot = c["total_lessons"]
-            comp = c["completed_lessons"]
-            c["progress_percent"] = round((comp / tot * 100) if tot > 0 else 0)
-            courses.append(c)
 
-        # Fetch upcoming & live classes for the student's enrolled courses
-        cursor.execute("""
-            SELECT lc.*, c.title as course_title, c.code as course_code, u.full_name as teacher_name,
-                   (SELECT COUNT(*) FROM live_class_questions WHERE live_class_id = lc.id) as question_count
-            FROM live_classes lc
-            JOIN courses c ON lc.course_id = c.id
-            JOIN users u ON lc.teacher_id = u.id
-            JOIN enrollments e ON e.course_id = c.id
-            WHERE e.user_id = ? AND lc.status IN ('scheduled', 'live')
-              AND c.status = 'published' AND c.deleted_at IS NULL
-            ORDER BY lc.scheduled_at ASC
-        """, (user["id"],))
-        upcoming_live_classes = [dict(r) for r in cursor.fetchall()]
+        if not user.get("is_approved", True):
+            if user.get("requested_course_id"):
+                cursor.execute("SELECT id, title, code FROM courses WHERE id = ? AND status != 'deleted'", (user["requested_course_id"],))
+                rc = cursor.fetchone()
+                if rc:
+                    requested_course = dict(rc)
+        else:
+            # Fetch all active published courses the student is enrolled in
+            cursor.execute("""
+                SELECT c.id, c.title, c.code, c.department, c.description, c.thumbnail_url,
+                       u.full_name as teacher_name,
+                       (SELECT COUNT(*) FROM lessons l JOIN modules m ON l.module_id = m.id WHERE m.course_id = c.id) as total_lessons,
+                       (SELECT COUNT(*) FROM lesson_progress lp 
+                        JOIN lessons l ON lp.lesson_id = l.id 
+                        JOIN modules m ON l.module_id = m.id 
+                        WHERE m.course_id = c.id AND lp.user_id = ? AND lp.is_completed = 1) as completed_lessons,
+                       (SELECT certificate_id FROM certificates cert WHERE cert.student_id = ? AND cert.course_id = c.id AND cert.status != 'revoked' LIMIT 1) as certificate_id
+                FROM enrollments e
+                JOIN courses c ON e.course_id = c.id
+                JOIN users u ON c.teacher_id = u.id
+                WHERE e.user_id = ? 
+                  AND c.is_published = 1 
+                  AND c.status = 'published' 
+                  AND c.deleted_at IS NULL
+                ORDER BY e.enrolled_at DESC
+            """, (user["id"], user["id"], user["id"]))
+            
+            courses_raw = cursor.fetchall()
+            for cr in courses_raw:
+                c = dict(cr)
+                tot = c["total_lessons"]
+                comp = c["completed_lessons"]
+                c["progress_percent"] = round((comp / tot * 100) if tot > 0 else 0)
+                courses.append(c)
 
-        # Fetch 1-on-1 mentoring sessions for the student
-        mentoring_sessions = get_student_mentoring_sessions(user["id"])
+            # Fetch upcoming & live classes for the student's enrolled courses
+            cursor.execute("""
+                SELECT lc.*, c.title as course_title, c.code as course_code, u.full_name as teacher_name,
+                       (SELECT COUNT(*) FROM live_class_questions WHERE live_class_id = lc.id) as question_count
+                FROM live_classes lc
+                JOIN courses c ON lc.course_id = c.id
+                JOIN users u ON lc.teacher_id = u.id
+                JOIN enrollments e ON e.course_id = c.id
+                WHERE e.user_id = ? AND lc.status IN ('scheduled', 'live')
+                  AND c.status = 'published' AND c.deleted_at IS NULL
+                ORDER BY lc.scheduled_at ASC
+            """, (user["id"],))
+            upcoming_live_classes = [dict(r) for r in cursor.fetchall()]
+
+            # Fetch 1-on-1 mentoring sessions for the student
+            mentoring_sessions = get_student_mentoring_sessions(user["id"])
 
     return templates.TemplateResponse("student_dashboard.html", {
         "request": request,
         "user": user,
         "courses": courses,
+        "requested_course": requested_course,
         "department_info": department_info,
         "upcoming_live_classes": upcoming_live_classes,
         "mentoring_sessions": mentoring_sessions
@@ -149,14 +171,22 @@ async def course_player(request: Request, course_id: int, lesson_id: int = None)
         if not course:
             raise HTTPException(status_code=404, detail="Course not found or has been removed from LMS")
 
-        # Enforce strict assignment: Students can only access courses explicitly assigned to them
+        # Enforce approval & strict assignment: Self-registered pending students & non-enrolled students cannot view content
         if user["role"] == "student":
+            if not user.get("is_approved", True):
+                return templates.TemplateResponse("unauthorized_course.html", {
+                    "request": request,
+                    "user": user,
+                    "course": dict(course),
+                    "pending_approval": True
+                }, status_code=403)
             cursor.execute("SELECT id FROM enrollments WHERE user_id = ? AND course_id = ?", (user["id"], course_id))
             if not cursor.fetchone():
                 return templates.TemplateResponse("unauthorized_course.html", {
                     "request": request,
                     "user": user,
-                    "course": dict(course)
+                    "course": dict(course),
+                    "pending_approval": False
                 }, status_code=403)
 
         # Get modules and lessons
@@ -263,6 +293,7 @@ async def mark_lesson_complete(request: Request, lesson_id: int):
     user = get_current_user(request)
     if not user:
         raise HTTPException(status_code=401, detail="Unauthorized")
+    _require_approved_student(user)
 
     with get_db() as conn:
         cursor = conn.cursor()
@@ -341,6 +372,7 @@ async def start_quiz(request: Request, quiz_id: int):
     user = get_current_user(request)
     if not user:
         raise HTTPException(status_code=401, detail="Unauthorized")
+    _require_approved_student(user)
 
     with get_db() as conn:
         cursor = conn.cursor()
@@ -364,6 +396,7 @@ async def submit_quiz(request: Request, quiz_id: int):
     user = get_current_user(request)
     if not user:
         raise HTTPException(status_code=401, detail="Unauthorized")
+    _require_approved_student(user)
 
     body = await request.json()
     answers = body.get("answers", {})  # Dict of { question_id: "A" / "B" / "C" / "D" }
@@ -522,6 +555,7 @@ async def explain_quiz_answer(request: Request):
     user = get_current_user(request)
     if not user:
         raise HTTPException(status_code=401, detail="Unauthorized")
+    _require_approved_student(user)
 
     try:
         body = await request.json()
@@ -608,6 +642,7 @@ async def live_classroom(request: Request, course_id: int, live_class_id: int):
     user = get_current_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=303)
+    _require_approved_student(user)
 
     live_class = get_live_class_by_id(live_class_id)
     if not live_class or live_class["course_id"] != course_id:
@@ -683,6 +718,8 @@ async def upload_answer_sheet(
     user = get_current_user(request)
     if not user:
         return JSONResponse(status_code=401, content={"error": "Not authenticated"})
+    if user.get("role") == "student" and not user.get("is_approved", True):
+        return JSONResponse(status_code=403, content={"error": "Waiting for administrator approval before uploading answer sheets."})
 
     if not is_ans_writing_enabled_for_course(course_id):
         return JSONResponse(status_code=403, content={"error": "Answer writing feature is disabled for this course's department."})
@@ -735,6 +772,8 @@ async def get_answer_sheets(request: Request, course_id: int):
     user = get_current_user(request)
     if not user:
         return JSONResponse(status_code=401, content={"error": "Not authenticated"})
+    if user.get("role") == "student" and not user.get("is_approved", True):
+        return JSONResponse(status_code=403, content={"error": "Waiting for administrator approval."})
     submissions = get_user_answer_sheet_submissions(user["id"], course_id)
     return JSONResponse(content={"submissions": submissions})
 
@@ -755,6 +794,8 @@ async def api_student_mentoring_request(
     user = get_current_user(request)
     if not user:
         return JSONResponse(status_code=401, content={"error": "Not authenticated"})
+    if user.get("role") == "student" and not user.get("is_approved", True):
+        return JSONResponse(status_code=403, content={"error": "Waiting for administrator approval."})
 
     session = create_student_mentoring_request(
         student_id=user["id"],
@@ -789,6 +830,8 @@ async def api_get_student_mentoring(request: Request):
     user = get_current_user(request)
     if not user:
         return JSONResponse(status_code=401, content={"error": "Not authenticated"})
+    if user.get("role") == "student" and not user.get("is_approved", True):
+        return JSONResponse(status_code=403, content={"error": "Waiting for administrator approval."})
     sessions = get_student_mentoring_sessions(user["id"])
     return JSONResponse({"status": "success", "sessions": sessions})
 

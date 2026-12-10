@@ -142,15 +142,19 @@ def init_db():
             "bio": "TEXT",
             "is_super_admin": "INTEGER DEFAULT 0",
             "signup_course_unlisted": "INTEGER DEFAULT 0",
+            "approval_status": "TEXT DEFAULT 'approved'",
+            "requested_course_id": "INTEGER",
             "last_active_at": "TIMESTAMP"
         }
         for col, col_type in new_cols.items():
             if col not in existing_cols:
                 cursor.execute(f"ALTER TABLE users ADD COLUMN {col} {col_type}")
         cursor.execute("UPDATE users SET last_active_at = CURRENT_TIMESTAMP WHERE last_active_at IS NULL")
+        cursor.execute("UPDATE users SET approval_status = 'approved' WHERE approval_status IS NULL OR TRIM(approval_status) = ''")
 
         # Create high-concurrency composite indexes for 7,000+ students
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_normalized ON users(normalized_name, normalized_guardian);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_role_approval ON users(role, approval_status);")
         cursor.execute("DROP INDEX IF EXISTS idx_users_firebase;")
         
         # 2. Courses Table
@@ -2276,10 +2280,11 @@ def get_state_program_analytics(state_filter: Optional[str] = None) -> dict:
         """)
         prog_count_map = {r["state_name"]: r["total_programs"] for r in cursor.fetchall()}
 
-        # Student totals & unassigned totals by state
+        # Student totals, pending approvals & unassigned totals by state
         cursor.execute("""
             SELECT TRIM(u.state) as state_name,
                    COUNT(*) as total_students,
+                   SUM(CASE WHEN COALESCE(u.approval_status, 'approved') = 'pending' THEN 1 ELSE 0 END) as pending_approval_students,
                    SUM(CASE WHEN EXISTS (
                        SELECT 1 FROM enrollments e JOIN courses c ON e.course_id = c.id
                        WHERE e.user_id = u.id AND c.status != 'deleted'
@@ -2297,7 +2302,12 @@ def get_state_program_analytics(state_filter: Optional[str] = None) -> dict:
         state_summaries = []
         for st_name in target_states:
             cfg = configs.get(st_name, {})
-            st_stats = student_stats_map.get(st_name, {"total_students": 0, "assigned_students": 0, "unassigned_students": 0})
+            st_stats = student_stats_map.get(st_name, {
+                "total_students": 0,
+                "pending_approval_students": 0,
+                "assigned_students": 0,
+                "unassigned_students": 0
+            })
             state_summaries.append({
                 "state_name": st_name,
                 "scheme_title": cfg.get("scheme_title") or "",
@@ -2309,6 +2319,7 @@ def get_state_program_analytics(state_filter: Optional[str] = None) -> dict:
                 "secondary_color": cfg.get("secondary_color") or "#06b6d4",
                 "total_programs": prog_count_map.get(st_name, 0),
                 "total_students": st_stats["total_students"] or 0,
+                "pending_approval_students": st_stats.get("pending_approval_students") or 0,
                 "assigned_students": st_stats["assigned_students"] or 0,
                 "unassigned_students": st_stats["unassigned_students"] or 0
             })
@@ -2324,10 +2335,10 @@ def get_state_program_analytics(state_filter: Optional[str] = None) -> dict:
             SELECT sc.state_name,
                    c.id as course_id, c.code as course_code, c.title as course_title,
                    c.department, c.subject, u_t.full_name as teacher_name,
-                   COUNT(DISTINCT CASE WHEN u_s.role = 'student' AND (TRIM(u_s.state) = sc.state_name COLLATE NOCASE OR u_s.state IS NULL OR TRIM(u_s.state) = '') THEN e.user_id END) as state_enrolled_students,
-                   COUNT(DISTINCT e.user_id) as total_enrolled_in_program,
-                   COUNT(DISTINCT CASE WHEN u_s.last_active_at >= datetime('now', '-7 days') THEN e.user_id END) as active_students,
-                   COUNT(DISTINCT CASE WHEN e.completed_at IS NOT NULL THEN e.user_id END) as completed_students
+                   COUNT(DISTINCT CASE WHEN u_s.role = 'student' AND COALESCE(u_s.approval_status, 'approved') = 'approved' AND (TRIM(u_s.state) = sc.state_name COLLATE NOCASE OR u_s.state IS NULL OR TRIM(u_s.state) = '') THEN e.user_id END) as state_enrolled_students,
+                   COUNT(DISTINCT CASE WHEN u_s.role = 'student' AND COALESCE(u_s.approval_status, 'approved') = 'approved' THEN e.user_id END) as total_enrolled_in_program,
+                   COUNT(DISTINCT CASE WHEN u_s.role = 'student' AND COALESCE(u_s.approval_status, 'approved') = 'approved' AND u_s.last_active_at >= datetime('now', '-7 days') THEN e.user_id END) as active_students,
+                   COUNT(DISTINCT CASE WHEN u_s.role = 'student' AND COALESCE(u_s.approval_status, 'approved') = 'approved' AND e.completed_at IS NOT NULL THEN e.user_id END) as completed_students
             FROM state_courses sc
             JOIN courses c ON sc.course_id = c.id
             LEFT JOIN users u_t ON c.teacher_id = u_t.id
@@ -2357,6 +2368,12 @@ def get_state_program_analytics(state_filter: Optional[str] = None) -> dict:
         """)
         total_unassigned_global_pool = cursor.fetchone()[0]
 
+        cursor.execute("""
+            SELECT COUNT(*) FROM users u
+            WHERE u.role = 'student' AND COALESCE(u.approval_status, 'approved') = 'pending'
+        """)
+        total_pending_approval = cursor.fetchone()[0]
+
         return {
             "active_states": all_active_states,
             "selected_state": clean_filter,
@@ -2365,7 +2382,8 @@ def get_state_program_analytics(state_filter: Optional[str] = None) -> dict:
             "total_active_states": len(all_active_states),
             "total_mapped_programs": sum(s["total_programs"] for s in state_summaries),
             "total_state_students": sum(s["total_students"] for s in state_summaries),
-            "total_unassigned_global_pool": total_unassigned_global_pool
+            "total_unassigned_global_pool": total_unassigned_global_pool,
+            "total_pending_approval": total_pending_approval
         }
 
 
@@ -2403,16 +2421,184 @@ def get_unassigned_global_pool_students(
                    COALESCE(u.state, '') as state,
                    COALESCE(u.district, '') as district,
                    COALESCE(u.school_name, '') as school_name,
+                   COALESCE(u.udise_code, '') as udise_code,
                    COALESCE(u.guardian_name, '') as guardian_name,
                    COALESCE(u.signup_course_unlisted, 0) as signup_course_unlisted,
+                   COALESCE(u.approval_status, 'approved') as approval_status,
+                   u.requested_course_id,
+                   rc.code as requested_course_code,
+                   rc.title as requested_course_title,
                    u.created_at
             FROM users u
+            LEFT JOIN courses rc ON u.requested_course_id = rc.id AND rc.status != 'deleted'
             WHERE {where_sql}
             ORDER BY u.created_at DESC, u.id DESC
             LIMIT ? OFFSET ?
         """, tuple(params + [limit, offset]))
         rows = [dict(r) for r in cursor.fetchall()]
         return total, rows
+
+
+def get_pending_approval_students(
+    state_filter: Optional[str] = None,
+    search: Optional[str] = None,
+    limit: int = 100,
+    offset: int = 0
+) -> tuple:
+    """Returns (total_count, rows) of self-registered students awaiting Admin approval."""
+    where_clauses = [
+        "u.role = 'student'",
+        "COALESCE(u.approval_status, 'approved') = 'pending'"
+    ]
+    params = []
+    if state_filter and state_filter != "all":
+        where_clauses.append("TRIM(u.state) = ? COLLATE NOCASE")
+        params.append(state_filter.strip())
+    if search and search.strip():
+        q = f"%{search.strip()}%"
+        where_clauses.append("(u.full_name LIKE ? OR u.user_id LIKE ? OR u.email LIKE ? OR u.state LIKE ? OR u.school_name LIKE ? OR u.udise_code LIKE ?)")
+        params.extend([q, q, q, q, q, q])
+
+    where_sql = " AND ".join(where_clauses)
+    with get_read_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute(f"SELECT COUNT(*) FROM users u WHERE {where_sql}", tuple(params))
+        total = cursor.fetchone()[0]
+
+        cursor.execute(f"""
+            SELECT u.id, u.user_id, u.full_name, u.email, u.phone, u.department,
+                   COALESCE(u.state, '') as state,
+                   COALESCE(u.district, '') as district,
+                   COALESCE(u.school_name, '') as school_name,
+                   COALESCE(u.udise_code, '') as udise_code,
+                   COALESCE(u.guardian_name, '') as guardian_name,
+                   COALESCE(u.signup_course_unlisted, 0) as signup_course_unlisted,
+                   COALESCE(u.approval_status, 'pending') as approval_status,
+                   u.requested_course_id,
+                   rc.code as requested_course_code,
+                   rc.title as requested_course_title,
+                   u.created_at
+            FROM users u
+            LEFT JOIN courses rc ON u.requested_course_id = rc.id AND rc.status != 'deleted'
+            WHERE {where_sql}
+            ORDER BY u.created_at DESC, u.id DESC
+            LIMIT ? OFFSET ?
+        """, tuple(params + [limit, offset]))
+        rows = [dict(r) for r in cursor.fetchall()]
+        return total, rows
+
+
+def approve_student_account(student_identifier, admin_user_id: int, assign_course_id: Optional[int] = None) -> Optional[dict]:
+    """
+    Approves a pending self-registered student account and unlocks their requested (or admin-assigned) course.
+    """
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT id, user_id, full_name, department, state, requested_course_id, signup_course_unlisted, approval_status
+            FROM users
+            WHERE role = 'student' AND (user_id = ? OR CAST(id AS TEXT) = ?)
+        """, (str(student_identifier), str(student_identifier)))
+        student = cursor.fetchone()
+        if not student:
+            return None
+
+        target_course_id = None
+        if assign_course_id and assign_course_id > 0:
+            target_course_id = assign_course_id
+        elif student["requested_course_id"]:
+            target_course_id = student["requested_course_id"]
+
+        enrolled_course = None
+        if target_course_id:
+            cursor.execute("""
+                SELECT id, code, title, department
+                FROM courses
+                WHERE id = ? AND is_published = 1 AND status = 'published' AND deleted_at IS NULL
+            """, (target_course_id,))
+            c_row = cursor.fetchone()
+            if c_row:
+                enrolled_course = dict(c_row)
+                cursor.execute("INSERT OR IGNORE INTO enrollments (user_id, course_id) VALUES (?, ?)", (student["id"], c_row["id"]))
+                new_dept = c_row["department"] or student["department"]
+                cursor.execute("""
+                    UPDATE users
+                    SET approval_status = 'approved', signup_course_unlisted = 0, department = ?
+                    WHERE id = ?
+                """, (new_dept, student["id"]))
+            else:
+                cursor.execute("UPDATE users SET approval_status = 'approved' WHERE id = ?", (student["id"],))
+        else:
+            cursor.execute("UPDATE users SET approval_status = 'approved' WHERE id = ?", (student["id"],))
+
+        msg = (
+            f"Your student account has been approved and your course '{enrolled_course['title']}' is now unlocked."
+            if enrolled_course
+            else "Your student account has been approved! You are now active in the Global Pool and an administrator will assign your course shortly."
+        )
+        notify_users(
+            [student["id"]],
+            "Account Approved!",
+            msg,
+            link="/student",
+            category="account",
+            event_type="student_account_approved",
+            conn=conn
+        )
+        log_audit(
+            admin_user_id,
+            "APPROVE_STUDENT_ACCOUNT",
+            "users",
+            student["user_id"],
+            f"Approved student {student['full_name']} ({student['user_id']})" + (f" & enrolled in course #{enrolled_course['id']}" if enrolled_course else " (Global Pool)"),
+            conn=conn
+        )
+        return {
+            "id": student["id"],
+            "user_id": student["user_id"],
+            "full_name": student["full_name"],
+            "approval_status": "approved",
+            "enrolled_course": enrolled_course
+        }
+
+
+def reject_student_account(student_identifier, admin_user_id: int) -> Optional[dict]:
+    """Rejects a student self-registration request and removes any pending enrollment."""
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT id, user_id, full_name FROM users
+            WHERE role = 'student' AND (user_id = ? OR CAST(id AS TEXT) = ?)
+        """, (str(student_identifier), str(student_identifier)))
+        student = cursor.fetchone()
+        if not student:
+            return None
+
+        cursor.execute("UPDATE users SET approval_status = 'rejected' WHERE id = ?", (student["id"],))
+        cursor.execute("DELETE FROM enrollments WHERE user_id = ?", (student["id"],))
+        notify_users(
+            [student["id"]],
+            "Registration Status Update",
+            "Your registration request was not approved by Administration. Please contact support or your coordinator for assistance.",
+            link="/student",
+            category="account",
+            event_type="student_account_rejected",
+            conn=conn
+        )
+        log_audit(
+            admin_user_id,
+            "REJECT_STUDENT_ACCOUNT",
+            "users",
+            student["user_id"],
+            f"Rejected self-signup for student {student['full_name']} ({student['user_id']})",
+            conn=conn
+        )
+        return {
+            "id": student["id"],
+            "user_id": student["user_id"],
+            "full_name": student["full_name"],
+            "approval_status": "rejected"
+        }
 
 
 

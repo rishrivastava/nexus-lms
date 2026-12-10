@@ -32,20 +32,30 @@
                         <span>{{ user.state }}{% if state_cfg and state_cfg.scheme_title %} &bull; {{ state_cfg.scheme_title }}{% endif %}</span>
                         <span>&bull;</span>
                         {% endif %}
+                        {% if not user.is_approved %}
+                        <span class="text-amber-300 font-bold"><i class="fa-solid fa-hourglass-half mr-1"></i> {% if user.approval_status == 'rejected' %}Registration Not Approved{% else %}Waiting for approval{% endif %}</span>
+                        {% else %}
                         <span>{% if courses %}Enrolled in: {{ courses|map(attribute='title')|join(', ') }}{% elif user.enrolled_courses_summary %}Enrolled in: {{ user.enrolled_courses_summary }}{% else %}Global Pool (Course Pending){% endif %}</span>
+                        {% endif %}
                     </div>
                     <h1 class="text-2xl sm:text-3xl font-bold tracking-tight">Welcome {{ user.full_name }}!</h1>
                     <p class="mt-1 text-white/85 text-xs sm:text-sm max-w-2xl leading-relaxed">
+                        {% if not user.is_approved %}
+                        Your self-registration is currently waiting for Administrator approval before your courses and learning content are unlocked.
+                        {% else %}
                         {{ (state_cfg.welcome_message if (state_cfg and state_cfg.welcome_message) else None) or (department_info.welcome_message if department_info and department_info.welcome_message else "Welcome to your student learning portal. Master your curriculum with curated modules, video lessons, and interactive doubt clearing.") }}
+                        {% endif %}
                     </p>
                 </div>
             </div>
 
             <div class="flex items-center gap-3 shrink-0">
+                {% if user.is_approved %}
                 <button type="button" onclick="openRequestMentoringModal()" class="px-4 py-2 rounded-xl bg-white text-slate-900 hover:bg-slate-50 text-xs font-bold transition flex items-center gap-2 shadow-sm">
                     <i class="fa-solid fa-comments theme-text"></i>
                     <span>Request 1-on-1 Mentoring</span>
                 </button>
+                {% endif %}
                 <a href="/profile" class="px-4 py-2 rounded-xl bg-white/15 hover:bg-white/25 backdrop-blur-sm border border-white/20 text-xs font-semibold text-white transition flex items-center gap-2">
                     <i class="fa-solid fa-id-badge"></i>
                     <span>Profile &amp; Photo</span>
@@ -53,6 +63,62 @@
             </div>
         </div>
     </div>
+
+    {% if not user.is_approved %}
+    <!-- Pending Admin Approval Gate -->
+    <div class="bg-white rounded-3xl border-2 border-amber-200 shadow-sm p-8 sm:p-10 text-center max-w-2xl mx-auto space-y-4">
+        <div class="w-16 h-16 bg-amber-100 text-amber-600 rounded-2xl flex items-center justify-center mx-auto shadow-inner">
+            <i class="fa-solid {% if user.approval_status == 'rejected' %}fa-circle-xmark text-red-600{% else %}fa-hourglass-half{% endif %} text-2xl"></i>
+        </div>
+        <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full {% if user.approval_status == 'rejected' %}bg-red-50 text-red-700 border border-red-200{% else %}bg-amber-100 text-amber-800 border border-amber-200{% endif %} text-[11px] font-bold uppercase tracking-wider">
+            {% if user.approval_status == 'rejected' %}Registration Not Approved{% else %}Waiting for approval{% endif %}
+        </span>
+        <h2 class="text-2xl font-extrabold text-slate-900">
+            {% if user.approval_status == 'rejected' %}Account Approval Declined{% else %}Waiting for Administrator Approval{% endif %}
+        </h2>
+        <p class="text-xs sm:text-sm text-slate-600 leading-relaxed max-w-xl mx-auto">
+            {% if user.approval_status == 'rejected' %}
+            Your student signup request could not be approved at this time. Please contact Administration or your State coordinator for further assistance.
+            {% else %}
+            Thank you for signing up! Your student account (ID: <strong class="font-mono text-indigo-700">{{ user.user_id }}</strong>) is currently <strong>waiting for approval</strong> from Administration before you can view courses and access learning content.
+            {% endif %}
+        </p>
+
+        <div class="bg-slate-50 border border-slate-200 rounded-2xl p-4 text-left text-xs grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-lg mx-auto">
+            <div>
+                <span class="text-[10px] font-bold uppercase text-slate-400 block">Selected State</span>
+                <span class="font-bold text-slate-800">{{ user.state or '—' }}</span>
+            </div>
+            <div>
+                <span class="text-[10px] font-bold uppercase text-slate-400 block">Requested Course / Scheme</span>
+                {% if requested_course %}
+                <span class="font-bold text-indigo-700">{{ requested_course.code }}: {{ requested_course.title }}</span>
+                {% else %}
+                <span class="font-bold text-amber-700">My course is not listed (Global Pool)</span>
+                {% endif %}
+            </div>
+            <div>
+                <span class="text-[10px] font-bold uppercase text-slate-400 block">UDISE No.</span>
+                <span class="font-mono font-semibold text-slate-700">{{ user.udise_code or 'Optional / Left Blank' }}</span>
+            </div>
+            <div>
+                <span class="text-[10px] font-bold uppercase text-slate-400 block">Approval Status</span>
+                <span class="font-bold {% if user.approval_status == 'rejected' %}text-red-600{% else %}text-amber-600{% endif %}">
+                    {% if user.approval_status == 'rejected' %}Not Approved{% else %}Waiting for approval{% endif %}
+                </span>
+            </div>
+        </div>
+
+        <div class="pt-2 flex flex-wrap items-center justify-center gap-3">
+            <a href="/student" class="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow-sm transition inline-flex items-center gap-1.5">
+                <i class="fa-solid fa-rotate"></i> Refresh Approval Status
+            </a>
+            <a href="/profile" class="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold transition inline-flex items-center gap-1.5">
+                <i class="fa-solid fa-user-pen"></i> View / Edit Profile Details
+            </a>
+        </div>
+    </div>
+    {% else %}
 
     <!-- Upcoming & Live Classes Section -->
     {% if upcoming_live_classes %}
@@ -322,6 +388,7 @@
         </div>
         {% endif %}
     </div>
+    {% endif %}
 </div>
 
 <!-- Modal: Student Request 1-on-1 Mentoring -->

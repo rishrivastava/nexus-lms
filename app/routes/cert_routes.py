@@ -83,6 +83,8 @@ async def student_course_certificate(request: Request, course_id: int):
     user = get_current_user(request)
     if not user:
         return RedirectResponse(url="/login", status_code=303)
+    if user.get("role") == "student" and not user.get("is_approved", True):
+        raise HTTPException(status_code=403, detail="Waiting for administrator approval before accessing courses or certificates.")
 
     with get_db() as conn:
         cursor = conn.cursor()

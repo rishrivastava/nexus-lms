@@ -81,19 +81,25 @@ def get_current_user(request: Request, include_courses: bool = True) -> Optional
             user_dict.pop("password_hash", None)
             user_dict["is_admin"] = user_dict.get("role") in ADMIN_ROLES
             user_dict["is_super"] = (user_dict.get("role") == "super_admin" or bool(user_dict.get("is_super_admin")))
+            approval_status = user_dict.get("approval_status") or "approved"
+            user_dict["approval_status"] = approval_status
+            user_dict["is_approved"] = (user_dict.get("role") != "student" or approval_status == "approved")
 
             if include_courses and user_dict.get("role") == "student":
-                cursor.execute("""
-                    SELECT c.id, c.code, c.title
-                    FROM enrollments e
-                    JOIN courses c ON e.course_id = c.id
-                    WHERE e.user_id = ? 
-                      AND c.is_published = 1 
-                      AND c.status = 'published' 
-                      AND c.deleted_at IS NULL
-                    ORDER BY e.enrolled_at DESC
-                """, (user_dict["id"],))
-                courses = [dict(c) for c in cursor.fetchall()]
+                if user_dict["is_approved"]:
+                    cursor.execute("""
+                        SELECT c.id, c.code, c.title
+                        FROM enrollments e
+                        JOIN courses c ON e.course_id = c.id
+                        WHERE e.user_id = ? 
+                          AND c.is_published = 1 
+                          AND c.status = 'published' 
+                          AND c.deleted_at IS NULL
+                        ORDER BY e.enrolled_at DESC
+                    """, (user_dict["id"],))
+                    courses = [dict(c) for c in cursor.fetchall()]
+                else:
+                    courses = []
                 user_dict["enrolled_courses"] = courses
                 user_dict["enrolled_courses_summary"] = ", ".join(c["title"] for c in courses) if courses else ""
 

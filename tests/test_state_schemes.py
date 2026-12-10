@@ -87,28 +87,62 @@ async def run_state_tests():
     assert st == 400 and "not available for Punjab" in body
     print("  ✓ Cross-state course signup strictly blocked (HTTP 400).")
 
-    print("\n=== 3. State Branding Rules (Hidden When Not Uploaded, Visible When Uploaded) ===")
-    # Punjab student signs up BEFORE branding logo/banner are uploaded
+    print("\n=== 3. Optional UDISE + Admin Approval Gate + State Branding Rules ===")
+    # Punjab student signs up BEFORE branding logo/banner are uploaded AND leaves UDISE blank
     pj_student = ASGIClient(app)
     st, _, _ = await pj_student.post("/signup", data={
         "full_name": "Harpreet Singh",
         "email": "harpreet.pj@student.test",
         "state": "Punjab",
         "course_id": str(c_punjab),
+        "udise_code": "",
         "password": "Password!123",
         "confirm_password": "Password!123"
     }, follow_redirects=False)
     assert st == 303
 
-    st, pj_dash_before, _ = await pj_student.get("/student")
+    # Before Admin approval: student sees "Waiting for approval" and CANNOT view courses or content
+    st, pj_dash_pending, _ = await pj_student.get("/student")
     assert st == 200
-    assert "Welcome Harpreet Singh!" in pj_dash_before
+    assert "Welcome Harpreet Singh!" in pj_dash_pending
+    assert "Waiting for approval" in pj_dash_pending
+    assert "Start Course" not in pj_dash_pending and "Continue Learning" not in pj_dash_pending
+
+    # Direct access to course player & content APIs strictly blocked while pending approval
+    st, blocked_course_html, _ = await pj_student.get(f"/course/{c_punjab}")
+    assert st == 403 and "Waiting for Approval" in blocked_course_html
+    st, _, _ = await pj_student.post("/api/quiz/1/start")
+    assert st == 403
+
+    # Profile also shows "Waiting for approval" and lets student leave UDISE blank cleanly
+    st, prof_pending_html, _ = await pj_student.get("/profile")
+    assert st == 200 and "Waiting for approval" in prof_pending_html and "UDISE No." in prof_pending_html
+    st, _, _ = await pj_student.post("/profile/update", data={"full_name": "Harpreet Singh", "udise_code": ""}, follow_redirects=False)
+    assert st == 303
+
     # Ensure neither state logo <img> nor state banner background-image is shown when NOT uploaded
-    assert "/static/uploads/states/" not in pj_dash_before
-    assert 'alt="Punjab Logo"' not in pj_dash_before
-    assert 'alt="Punjab Scheme Logo"' not in pj_dash_before
-    assert "background-image: url(" not in pj_dash_before
-    print("  ✓ Verified: Unuploaded state banner & state logo are completely hidden from students.")
+    assert "/static/uploads/states/" not in pj_dash_pending
+    assert 'alt="Punjab Logo"' not in pj_dash_pending
+    assert 'alt="Punjab Scheme Logo"' not in pj_dash_pending
+    assert "background-image: url(" not in pj_dash_pending
+    print("  ✓ Optional blank UDISE & pre-approval 'Waiting for approval' block (HTTP 403) + hidden state branding verified.")
+
+    # Super Admin inspects Pending Approvals queue and approves Harpreet Singh
+    st, pend_json, _ = await sa.get("/api/department/pending-approvals")
+    assert st == 200
+    pend_rows = json.loads(pend_json)["students"]
+    harpreet_row = next((r for r in pend_rows if r["email"] == "harpreet.pj@student.test"), None)
+    assert harpreet_row is not None and harpreet_row["requested_course_id"] == c_punjab
+
+    st, appr_res, _ = await sa.post(f"/department/students/{harpreet_row['user_id']}/approve", json_data={})
+    assert st == 200 and json.loads(appr_res)["student"]["approval_status"] == "approved"
+
+    # Now Harpreet Singh sees the course & can open course content
+    st, pj_dash_approved, _ = await pj_student.get("/student")
+    assert st == 200 and "Waiting for approval" not in pj_dash_approved
+    st, course_ok_html, _ = await pj_student.get(f"/course/{c_punjab}")
+    assert st == 200 and "Waiting for Approval" not in course_ok_html
+    print("  ✓ Admin approval unlocks student's course dashboard & /course content.")
 
     # Now Super Admin configures Punjab colour scheme, logo, and banner
     upsert_state_config(
@@ -128,7 +162,7 @@ async def run_state_tests():
     assert "Punjab Mission Excellence" in pj_dash_after
     print("  ✓ Uploaded state banner, state logo, and colour scheme render dynamically for Punjab student.")
 
-    print("\n=== 4. 'My course is not listed' -> Global Pool Visibility for Super Admin ===")
+    print("\n=== 4. 'My course is not listed' -> Approval + Global Pool Visibility & Rejection Check ===")
     gp_student = ASGIClient(app)
     st, _, _ = await gp_student.post("/signup", data={
         "full_name": "Meera Nair",
@@ -139,6 +173,16 @@ async def run_state_tests():
         "confirm_password": "Password!123"
     }, follow_redirects=False)
     assert st == 303
+
+    # Before approval: waiting for approval
+    st, gp_wait, _ = await gp_student.get("/student")
+    assert st == 200 and "Waiting for approval" in gp_wait
+
+    # Approve Meera -> enters active Global Pool (no course assigned yet)
+    st, pend_json2, _ = await sa.get("/api/department/pending-approvals")
+    meera_row = next(r for r in json.loads(pend_json2)["students"] if r["email"] == "meera.gp@student.test")
+    st, _, _ = await sa.post(f"/department/students/{meera_row['user_id']}/approve", json_data={})
+    assert st == 200
 
     st, gp_dash, _ = await gp_student.get("/student")
     assert st == 200 and "Global Pool" in gp_dash and "No Course Assigned Yet" in gp_dash
@@ -151,7 +195,27 @@ async def run_state_tests():
 
     st, dept_unassigned_html, _ = await sa.get("/department", query_params={"tab": "students", "unassigned_only": "1"})
     assert st == 200 and "Meera Nair" in dept_unassigned_html and "Unassigned (Global Pool)" in dept_unassigned_html
-    print("  ✓ Student choosing 'My course is not listed' lands in Global Pool & is visible to Super Admin.")
+
+    # Verify reject flow keeps course blocked
+    rej_student = ASGIClient(app)
+    st, _, _ = await rej_student.post("/signup", data={
+        "full_name": "Test Rejected Student",
+        "email": "rej.student@student.test",
+        "state": "Punjab",
+        "course_id": str(c_punjab),
+        "password": "Password!123",
+        "confirm_password": "Password!123"
+    }, follow_redirects=False)
+    assert st == 303
+    st, pend_json3, _ = await sa.get("/api/department/pending-approvals")
+    rej_row = next(r for r in json.loads(pend_json3)["students"] if r["email"] == "rej.student@student.test")
+    st, _, _ = await sa.post(f"/department/students/{rej_row['user_id']}/reject", json_data={})
+    assert st == 200
+    st, rej_dash, _ = await rej_student.get("/student")
+    assert st == 200 and "Account Approval Declined" in rej_dash
+    st, _, _ = await rej_student.get(f"/course/{c_punjab}")
+    assert st == 403
+    print("  ✓ Global Pool approval & rejection access gating verified.")
 
     print("\n=== 5. State & Program-Wise Dashboards ===")
     st, sp_html, _ = await sa.get("/department", query_params={"tab": "state-programs"})

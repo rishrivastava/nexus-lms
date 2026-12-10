@@ -12,7 +12,8 @@ from app.database import (
     assign_teacher_to_course, get_all_answer_sheets_summary,
     get_state_config, get_all_state_configs, upsert_state_config,
     get_courses_for_state, set_state_courses, get_course_states_map,
-    get_state_program_analytics, get_unassigned_global_pool_students
+    get_state_program_analytics, get_unassigned_global_pool_students,
+    get_pending_approval_students, approve_student_account, reject_student_account
 )
 from app.auth import get_current_user, hash_password, ADMIN_ROLES, invalidate_user_cache
 from app.cache import analytics_cache
@@ -188,7 +189,8 @@ async def department_dashboard(
     page_size: int = 50,
     search: str = None,
     state_filter: str = None,
-    unassigned_only: int = 0
+    unassigned_only: int = 0,
+    approval_filter: str = None
 ):
     user = require_dept_admin_or_teacher(request)
     page = max(1, page)
@@ -697,8 +699,15 @@ async def department_dashboard(
                 WHERE e_chk.user_id = u.id AND c_chk.status != 'deleted'
             )"""
 
-        count_query = f"SELECT COUNT(*) FROM users u WHERE u.role = 'student'{dept_filter_sql}{state_sql}{unassigned_sql}{search_sql}"
-        cursor.execute(count_query, dept_filter_params + state_params + search_params)
+        approval_sql = ""
+        approval_params = []
+        clean_approval_filter = (approval_filter or "all").strip().lower()
+        if clean_approval_filter in ("pending", "approved", "rejected"):
+            approval_sql = " AND COALESCE(u.approval_status, 'approved') = ?"
+            approval_params = [clean_approval_filter]
+
+        count_query = f"SELECT COUNT(*) FROM users u WHERE u.role = 'student'{dept_filter_sql}{state_sql}{unassigned_sql}{approval_sql}{search_sql}"
+        cursor.execute(count_query, dept_filter_params + state_params + approval_params + search_params)
         student_total = cursor.fetchone()[0]
         student_total_pages = max(1, (student_total + page_size - 1) // page_size)
 
@@ -712,6 +721,10 @@ async def department_dashboard(
                 u.must_change_password,
                 u.last_active_at,
                 COALESCE(u.signup_course_unlisted, 0) as signup_course_unlisted,
+                COALESCE(u.approval_status, 'approved') as approval_status,
+                u.requested_course_id,
+                rc.code as requested_course_code,
+                rc.title as requested_course_title,
                 COALESCE(u.guardian_name, '') as guardian_name,
                 COALESCE(u.school_name, '') as school_name,
                 COALESCE(u.udise_code, '') as udise_code,
@@ -725,11 +738,12 @@ async def department_dashboard(
                 (SELECT COUNT(*) FROM lesson_progress lp WHERE lp.user_id = u.id AND lp.is_completed = 1) as completed_lessons_count,
                 (SELECT COALESCE(AVG(qa.score_percent), 0) FROM quiz_attempts qa WHERE qa.user_id = u.id) as avg_quiz_score
             FROM users u
-            WHERE u.role = 'student'{dept_filter_sql}{state_sql}{unassigned_sql}{search_sql}
-            ORDER BY u.user_id ASC
+            LEFT JOIN courses rc ON u.requested_course_id = rc.id AND rc.status != 'deleted'
+            WHERE u.role = 'student'{dept_filter_sql}{state_sql}{unassigned_sql}{approval_sql}{search_sql}
+            ORDER BY CASE WHEN COALESCE(u.approval_status, 'approved') = 'pending' THEN 0 ELSE 1 END, u.created_at DESC, u.user_id ASC
             LIMIT ? OFFSET ?
         """
-        cursor.execute(query, dept_filter_params + state_params + search_params + [page_size, offset])
+        cursor.execute(query, dept_filter_params + state_params + approval_params + search_params + [page_size, offset])
         student_rows = [dict(r) for r in cursor.fetchall()]
         for s in student_rows:
             s["avg_quiz_score"] = round(s["avg_quiz_score"], 1)
@@ -785,6 +799,7 @@ async def department_dashboard(
     state_configs_map = get_all_state_configs()
     course_states_map = get_course_states_map()
     unassigned_total, unassigned_students = get_unassigned_global_pool_students(state_filter=state_filter, search=search, limit=100, offset=0)
+    pending_approvals_total, pending_approval_students = get_pending_approval_students(state_filter=state_filter, search=search, limit=100, offset=0)
 
     return templates.TemplateResponse("department_dashboard.html", {
         "request": request,
@@ -865,11 +880,14 @@ async def department_dashboard(
         "indian_states": INDIAN_STATES,
         "state_filter": state_filter or "all",
         "unassigned_only": unassigned_only,
+        "approval_filter": clean_approval_filter,
         "state_program_analytics": state_program_analytics,
         "state_configs_map": state_configs_map,
         "course_states_map": course_states_map,
         "unassigned_total": unassigned_total,
-        "unassigned_students": unassigned_students
+        "unassigned_students": unassigned_students,
+        "pending_approvals_total": pending_approvals_total,
+        "pending_approval_students": pending_approval_students
     })
 
 @router.post("/department/courses/assign")
@@ -2188,6 +2206,7 @@ async def api_department_students_paginated(
         cursor.execute(f"""
             SELECT u.id as user_id_int, u.user_id, u.full_name, u.department, u.email,
                    u.must_change_password, u.last_active_at,
+                   COALESCE(u.approval_status, 'approved') as approval_status,
                    COALESCE(u.guardian_name, '') as guardian_name,
                    COALESCE(u.school_name, '') as school_name,
                    COALESCE(u.udise_code, '') as udise_code,
@@ -2342,6 +2361,84 @@ async def api_global_pool_unassigned_students(
         "total_pages": max(1, (total + page_size - 1) // page_size),
         "students": rows
     })
+
+
+@router.get("/api/department/pending-approvals")
+async def api_pending_student_approvals(
+    request: Request,
+    state_filter: str = None,
+    search: str = None,
+    page: int = 1,
+    page_size: int = 50
+):
+    """Returns self-registered students awaiting administrator approval."""
+    require_dept_admin(request)
+    page = max(1, page)
+    page_size = min(200, max(10, page_size))
+    offset = (page - 1) * page_size
+    total, rows = get_pending_approval_students(
+        state_filter=state_filter,
+        search=search,
+        limit=page_size,
+        offset=offset
+    )
+    return JSONResponse({
+        "status": "success",
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": max(1, (total + page_size - 1) // page_size),
+        "students": rows
+    })
+
+
+@router.post("/department/students/{student_identifier}/approve")
+async def handle_approve_student(request: Request, student_identifier: str):
+    """Approves a self-signed-up student and unlocks their requested/assigned course."""
+    admin = require_dept_admin(request)
+    content_type = request.headers.get("content-type", "")
+    assign_course_id = None
+
+    if "application/json" in content_type:
+        body = await request.json()
+        raw_cid = body.get("course_id") or body.get("assign_course_id")
+    else:
+        form = await request.form()
+        raw_cid = form.get("course_id") or form.get("assign_course_id")
+
+    if raw_cid is not None and str(raw_cid).strip() not in ("", "0", "none", "unlisted"):
+        try:
+            assign_course_id = int(raw_cid)
+        except (ValueError, TypeError):
+            assign_course_id = None
+
+    result = approve_student_account(student_identifier, admin_user_id=admin["id"], assign_course_id=assign_course_id)
+    if not result:
+        raise HTTPException(status_code=404, detail="Student not found")
+
+    invalidate_user_cache(result["user_id"])
+    analytics_cache.clear()
+
+    if "application/json" in content_type or "application/json" in request.headers.get("accept", ""):
+        return JSONResponse({"status": "success", "student": result})
+    return RedirectResponse(url=f"/department?tab=students&student_approved={result['user_id']}", status_code=303)
+
+
+@router.post("/department/students/{student_identifier}/reject")
+async def handle_reject_student(request: Request, student_identifier: str):
+    """Rejects a pending self-signed-up student account."""
+    admin = require_dept_admin(request)
+    result = reject_student_account(student_identifier, admin_user_id=admin["id"])
+    if not result:
+        raise HTTPException(status_code=404, detail="Student not found")
+
+    invalidate_user_cache(result["user_id"])
+    analytics_cache.clear()
+
+    content_type = request.headers.get("content-type", "")
+    if "application/json" in content_type or "application/json" in request.headers.get("accept", ""):
+        return JSONResponse({"status": "success", "student": result})
+    return RedirectResponse(url=f"/department?tab=students&student_rejected={result['user_id']}", status_code=303)
 
 
 
