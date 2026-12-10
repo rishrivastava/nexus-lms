@@ -8,7 +8,7 @@ from app.database import (
     get_teacher_pending_answer_sheets, complete_answer_sheet_evaluation,
     create_teacher_mentoring_request, get_teacher_mentoring_sessions,
     complete_mentoring_session, is_ans_writing_enabled_for_course,
-    is_ans_writing_enabled_for_department
+    is_ans_writing_enabled_for_department, map_course_to_states, get_course_states_map
 )
 from app.auth import get_current_user, ADMIN_ROLES
 from app.cache import analytics_cache
@@ -20,7 +20,7 @@ import io
 import csv
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
-from typing import Optional
+from typing import Optional, List
 
 router = APIRouter()
 
@@ -758,7 +758,9 @@ async def edit_course(
     duration_hours: Optional[int] = Form(None),
     status_val: str = Form("published"),
     teacher_id: Optional[int] = Form(None),
-    notify_students: int = Form(0)
+    notify_students: int = Form(0),
+    state_mapping_submitted: Optional[str] = Form(None),
+    mapped_states: List[str] = Form([])
 ):
     user = require_teacher_or_admin(request)
     
@@ -865,6 +867,10 @@ async def edit_course(
             enrolled_ids = [r[0] for r in cursor.fetchall()]
             notify_users(enrolled_ids, f"Course Update: {title}", f"The course details and learning materials for '{title}' have been updated.", f"/course/{course_id}", "course", "content_published", conn=conn)
 
+    if user["role"] in ADMIN_ROLES and state_mapping_submitted:
+        map_course_to_states(course_id, mapped_states or [], admin_user_id=user["id"])
+
+    analytics_cache.clear()
     return RedirectResponse(url=f"/teacher/course/{course_id}?saved=1", status_code=303)
 
 @router.post("/teacher/course/{course_id}/archive")
@@ -1029,6 +1035,7 @@ async def course_editor(request: Request, course_id: int):
         ans_writing_enabled = is_ans_writing_enabled_for_course(course_id)
         live_classes = get_live_classes_for_course(course_id)
         answer_sheets = get_course_answer_sheet_submissions(course_id) if ans_writing_enabled else []
+        mapped_states = get_course_states_map().get(course_id, [])
 
     return templates.TemplateResponse("course_editor.html", {
         "request": request,
@@ -1039,7 +1046,8 @@ async def course_editor(request: Request, course_id: int):
         "allow_teacher_ai_quiz": allow_teacher_ai_quiz,
         "live_classes": live_classes,
         "answer_sheets": answer_sheets,
-        "ans_writing_enabled": ans_writing_enabled
+        "ans_writing_enabled": ans_writing_enabled,
+        "mapped_states": mapped_states
     })
 
 @router.post("/teacher/course/{course_id}/module")

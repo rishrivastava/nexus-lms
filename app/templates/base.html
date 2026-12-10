@@ -4,6 +4,9 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     {% set brand = get_branding() %}
+    {% set state_cfg = get_user_state_config(user) if (user and user.role == 'student') else None %}
+    {% set active_primary = state_cfg.primary_color if (state_cfg and state_cfg.primary_color) else (brand.brand_color or "#4f46e5") %}
+    {% set active_secondary = state_cfg.secondary_color if (state_cfg and state_cfg.secondary_color) else (brand.secondary_brand_color or "#06b6d4") %}
     <title>{% block title %}LEAD Group - transforming education{% endblock %}</title>
     <!-- Google Fonts: Outfit, Poppins, Inter, Noto Sans Devanagari, Merriweather -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -17,8 +20,8 @@
             theme: {
                 extend: {
                     colors: {
-                        brand: '{{ brand.brand_color or "#4f46e5" }}',
-                        brandsec: '{{ brand.secondary_brand_color or "#06b6d4" }}'
+                        brand: '{{ active_primary }}',
+                        brandsec: '{{ active_secondary }}'
                     }
                 }
             }
@@ -27,8 +30,8 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <style>
         :root {
-            --brand-theme: {{ brand.brand_color or "#4f46e5" }};
-            --brand-secondary: {{ brand.secondary_brand_color or "#06b6d4" }};
+            --brand-theme: {{ active_primary }};
+            --brand-secondary: {{ active_secondary }};
             {% if brand.font_family == 'merriweather' %}
                 --font-heading: 'Merriweather', 'Noto Sans Devanagari', serif;
                 --font-body: 'Inter', 'Noto Sans Devanagari', sans-serif;
@@ -147,11 +150,25 @@
                 <!-- Logo & Brand Header -->
                 <div class="flex items-center space-x-3">
                     <a href="/" class="flex items-center space-x-3 group">
-                        <img src="/static/images/lead_group_logo.png" alt="LEAD Group" class="h-10 sm:h-11 max-w-[160px] object-contain drop-shadow-2xs">
-                        <div class="border-l border-slate-200 pl-3">
-                            <span class="text-sm sm:text-base font-bold text-slate-900 tracking-tight leading-tight block">Leadership Boulevard</span>
-                            <span class="text-[10px] sm:text-[11px] block text-indigo-600 font-bold tracking-wide uppercase">transforming education</span>
-                        </div>
+                        {% if user and user.role == 'student' %}
+                            {% if state_cfg and state_cfg.logo_url %}
+                            <img src="{{ state_cfg.logo_url }}" alt="{{ user.state }} Scheme Logo" class="h-10 sm:h-11 max-w-[160px] object-contain drop-shadow-2xs">
+                            {% endif %}
+                            <div class="{% if state_cfg and state_cfg.logo_url %}border-l border-slate-200 pl-3{% endif %}">
+                                <span class="text-sm sm:text-base font-bold text-slate-900 tracking-tight leading-tight block">
+                                    {{ state_cfg.scheme_title if (state_cfg and state_cfg.scheme_title) else 'Leadership Boulevard' }}
+                                </span>
+                                <span class="text-[10px] sm:text-[11px] block font-bold tracking-wide uppercase theme-text">
+                                    {{ user.state ~ ' Learning Portal' if user.state else 'transforming education' }}
+                                </span>
+                            </div>
+                        {% else %}
+                            <img src="/static/images/lead_group_logo.png" alt="LEAD Group" class="h-10 sm:h-11 max-w-[160px] object-contain drop-shadow-2xs">
+                            <div class="border-l border-slate-200 pl-3">
+                                <span class="text-sm sm:text-base font-bold text-slate-900 tracking-tight leading-tight block">Leadership Boulevard</span>
+                                <span class="text-[10px] sm:text-[11px] block text-indigo-600 font-bold tracking-wide uppercase">transforming education</span>
+                            </div>
+                        {% endif %}
                     </a>
                 </div>
 
@@ -248,7 +265,29 @@
         </div>
     </header>
 
-    <!-- Prominent Department Branding Header Banner (Requirement 1) -->
+    <!-- Prominent Branding Header Banner (For Students: ONLY visible if state banner is uploaded) -->
+    {% if user and user.role == 'student' %}
+        {% if state_cfg and state_cfg.banner_url %}
+        <div class="relative text-white overflow-hidden shadow-inner border-b border-black/20" style="background: linear-gradient(120deg, {{ active_primary }}, {{ active_secondary }});">
+            <div class="absolute inset-0 z-0 opacity-35 bg-cover bg-center" style="background-image: url('{{ state_cfg.banner_url }}');"></div>
+            <div class="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-6">
+                <div class="flex items-center justify-between gap-4">
+                    <div class="space-y-1">
+                        <span class="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-white/90">
+                            <i class="fa-solid fa-location-dot"></i> {{ user.state }} State Program
+                        </span>
+                        <h1 class="text-xl sm:text-2xl font-black tracking-tight text-white">
+                            {{ state_cfg.scheme_title or (user.state ~ ' Education Initiative') }}
+                        </h1>
+                    </div>
+                    {% if state_cfg.logo_url %}
+                    <img src="{{ state_cfg.logo_url }}" alt="{{ user.state }} Logo" class="h-12 max-w-[140px] object-contain bg-white/95 rounded-xl p-1.5 shadow-sm">
+                    {% endif %}
+                </div>
+            </div>
+        </div>
+        {% endif %}
+    {% else %}
     <div class="relative bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white overflow-hidden shadow-inner border-b border-indigo-950/40">
         {% if brand.department_banner_url %}
         <div class="absolute inset-0 z-0 opacity-20 bg-cover bg-center" style="background-image: url('{{ brand.department_banner_url }}');"></div>
@@ -304,6 +343,7 @@
             </div>
         </div>
     </div>
+    {% endif %}
 
     <!-- Main Content Area -->
     <main class="flex-1">

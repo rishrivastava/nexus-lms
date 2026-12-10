@@ -63,6 +63,10 @@
             <i class="fa-solid fa-chart-pie"></i>
             <span>Overview Dashboard</span>
         </button>
+        <button onclick="switchTab('state-programs')" id="tabBtn-state-programs" class="tab-btn pb-3 px-2.5 border-b-2 border-transparent text-slate-500 hover:text-slate-800 flex items-center space-x-2 whitespace-nowrap">
+            <i class="fa-solid fa-map-location-dot text-emerald-600"></i>
+            <span>State &amp; Program Dashboards</span>
+        </button>
         <button onclick="switchTab('participation')" id="tabBtn-participation" class="tab-btn pb-3 px-2.5 border-b-2 border-transparent text-slate-500 hover:text-slate-800 flex items-center space-x-2 whitespace-nowrap">
             <i class="fa-solid fa-users-viewfinder"></i>
             <span>Subject Participation</span>
@@ -118,6 +122,10 @@
         <button onclick="switchTab('departments')" id="tabBtn-departments" class="tab-btn pb-3 px-2.5 border-b-2 border-transparent text-slate-500 hover:text-slate-800 flex items-center space-x-2 whitespace-nowrap">
             <i class="fa-solid fa-shapes text-indigo-600"></i>
             <span>Departments & Buckets</span>
+        </button>
+        <button onclick="switchTab('state-schemes')" id="tabBtn-state-schemes" class="tab-btn pb-3 px-2.5 border-b-2 border-transparent text-slate-500 hover:text-slate-800 flex items-center space-x-2 whitespace-nowrap">
+            <i class="fa-solid fa-landmark-flag text-indigo-600"></i>
+            <span>State Schemes &amp; Branding</span>
         </button>
         <button onclick="switchTab('answer-sheets')" id="tabBtn-answer-sheets" class="tab-btn pb-3 px-2.5 border-b-2 border-transparent text-slate-500 hover:text-slate-800 flex items-center space-x-2 whitespace-nowrap">
             <i class="fa-solid fa-file-pdf text-rose-600"></i>
@@ -874,10 +882,20 @@
                     <p class="text-xs text-slate-500">Master database of all registered students with duplicate detection by Student Name + Guardian Name.</p>
                 </div>
                 <div class="flex flex-wrap items-center gap-2">
-                    <form method="GET" action="/department" class="flex items-center gap-1.5">
+                    <form method="GET" action="/department" class="flex flex-wrap items-center gap-1.5">
                         <input type="hidden" name="tab" value="students">
                         {% if selected_dept %}<input type="hidden" name="department" value="{{ selected_dept }}">{% endif %}
-                        <input type="text" id="studentSearch" name="search" value="{{ student_search or '' }}" onkeyup="filterStudentTable()" placeholder="Search ID, Name, School..."
+                        <select name="state_filter" onchange="this.form.submit()" class="px-2.5 py-1.5 border border-slate-300 rounded-xl text-xs bg-white text-slate-700 font-semibold focus:ring-2 focus:ring-indigo-500">
+                            <option value="all">All States</option>
+                            {% for st in indian_states %}
+                            <option value="{{ st }}" {% if state_filter == st %}selected{% endif %}>{{ st }}</option>
+                            {% endfor %}
+                        </select>
+                        <label class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-bold cursor-pointer {% if unassigned_only %}bg-amber-50 border-amber-300 text-amber-800{% else %}bg-white border-slate-300 text-slate-600 hover:bg-slate-50{% endif %}">
+                            <input type="checkbox" name="unassigned_only" value="1" {% if unassigned_only %}checked{% endif %} onchange="this.form.submit()" class="rounded text-amber-600">
+                            <span>Unassigned Only ({{ unassigned_total }})</span>
+                        </label>
+                        <input type="text" id="studentSearch" name="search" value="{{ student_search or '' }}" onkeyup="filterStudentTable()" placeholder="Search ID, Name, State, School..."
                             class="px-3 py-1.5 border border-slate-300 rounded-xl text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none">
                         <button type="submit" class="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold transition" title="Search entire database">
                             <i class="fa-solid fa-magnifying-glass"></i>
@@ -927,8 +945,15 @@
                                 <span>{{ s.district or '-' }}</span>
                                 {% if s.state %}<span class="text-slate-400">, {{ s.state }}</span>{% endif %}
                             </td>
-                            <td class="px-4 py-3.5 font-mono text-[11px] text-indigo-700">
-                                {{ s.assigned_course_codes or 'None' }}
+                            <td class="px-4 py-3.5 font-mono text-[11px]">
+                                {% if s.assigned_course_codes %}
+                                    <span class="text-indigo-700 font-bold">{{ s.assigned_course_codes }}</span>
+                                {% else %}
+                                    <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                                        <i class="fa-solid fa-circle-exclamation text-[9px]"></i>
+                                        Unassigned (Global Pool){% if s.signup_course_unlisted %} &bull; Not Listed{% endif %}
+                                    </span>
+                                {% endif %}
                             </td>
                             <td class="px-4 py-3.5 text-center">
                                 {% if s.must_change_password %}
@@ -3170,6 +3195,375 @@ in
         </div>
     </div>
     {% endif %}
+
+    <!-- =================================================================== -->
+    <!-- TAB: STATE & PROGRAM-WISE DASHBOARDS                                -->
+    <!-- =================================================================== -->
+    <div id="tab-state-programs" class="tab-content hidden space-y-6">
+        <div class="bg-white rounded-3xl border border-slate-200/80 p-6 sm:p-8 shadow-sm flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+            <div>
+                <div class="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 text-xs font-semibold mb-2">
+                    <i class="fa-solid fa-map-location-dot"></i>
+                    <span>State &amp; Program-Wise Executive Dashboards</span>
+                </div>
+                <h2 class="text-2xl font-bold text-slate-900 tracking-tight">State Programs &amp; Learner Analytics</h2>
+                <p class="text-xs sm:text-sm text-slate-500 mt-1 max-w-3xl">
+                    Monitor total active programs per Indian state, total students enrolled in each program, and unassigned learners in the Global Pool.
+                </p>
+            </div>
+            <form method="GET" action="/department" class="flex items-center gap-2 shrink-0 text-xs">
+                <input type="hidden" name="tab" value="state-programs">
+                <select name="state_filter" onchange="this.form.submit()" class="px-3.5 py-2 border border-slate-300 rounded-xl bg-white text-slate-800 font-bold focus:ring-2 focus:ring-indigo-500">
+                    <option value="all">All Indian States ({{ state_program_analytics.total_active_states }})</option>
+                    {% for st in indian_states %}
+                    <option value="{{ st }}" {% if state_filter == st %}selected{% endif %}>{{ st }}</option>
+                    {% endfor %}
+                </select>
+            </form>
+        </div>
+
+        <!-- 4 State-Program KPI Cards -->
+        <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-1">
+                <span class="text-xs font-bold text-slate-400 uppercase tracking-wider block">Active States</span>
+                <div class="text-2xl sm:text-3xl font-black text-slate-900">{{ state_program_analytics.total_active_states }}</div>
+                <span class="text-[11px] text-slate-500">States with schemes or learners</span>
+            </div>
+            <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-1">
+                <span class="text-xs font-bold text-slate-400 uppercase tracking-wider block">Total Programs (State-Wise)</span>
+                <div class="text-2xl sm:text-3xl font-black text-indigo-600">{{ state_program_analytics.total_mapped_programs }}</div>
+                <span class="text-[11px] text-indigo-600 font-medium">Mapped schemes across states</span>
+            </div>
+            <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-1">
+                <span class="text-xs font-bold text-slate-400 uppercase tracking-wider block">Total State Students</span>
+                <div class="text-2xl sm:text-3xl font-black text-emerald-600">{{ state_program_analytics.total_state_students }}</div>
+                <span class="text-[11px] text-emerald-600 font-medium">Registered across state portals</span>
+            </div>
+            <div onclick="window.location='/department?tab=students&unassigned_only=1'" class="bg-white rounded-2xl border border-amber-200 hover:border-amber-400 p-5 shadow-sm space-y-1 cursor-pointer transition">
+                <span class="text-xs font-bold text-amber-600 uppercase tracking-wider block">Global Pool (Unassigned)</span>
+                <div class="text-2xl sm:text-3xl font-black text-amber-600">{{ state_program_analytics.total_unassigned_global_pool }}</div>
+                <span class="text-[11px] text-amber-700 font-semibold">Click to inspect unassigned students &rarr;</span>
+            </div>
+        </div>
+
+        <!-- Dashboard A: State-Wise Summary Table (Total Programs + Total Students per State) -->
+        <div class="bg-white rounded-3xl border border-slate-200/80 shadow-sm overflow-hidden">
+            <div class="p-5 border-b border-slate-100 flex items-center justify-between">
+                <div>
+                    <h3 class="font-bold text-slate-900 text-sm">1. Total Programs &amp; Students — State-Wise Summary</h3>
+                    <p class="text-xs text-slate-500">Click any state to inspect its program breakdown or configure state branding.</p>
+                </div>
+            </div>
+            <div class="overflow-x-auto">
+                <table class="min-w-full divide-y divide-slate-200 text-left text-xs">
+                    <thead class="bg-slate-50 text-[11px] font-bold text-slate-500 uppercase tracking-wider">
+                        <tr>
+                            <th class="px-5 py-3.5">State / UT</th>
+                            <th class="px-5 py-3.5">Scheme Title &amp; Branding</th>
+                            <th class="px-5 py-3.5 text-center">Total Programs</th>
+                            <th class="px-5 py-3.5 text-center">Total Students</th>
+                            <th class="px-5 py-3.5 text-center">Enrolled</th>
+                            <th class="px-5 py-3.5 text-center">Unassigned (Global Pool)</th>
+                            <th class="px-5 py-3.5 text-right">Drill Down</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                        {% for st in state_program_analytics.state_summaries %}
+                        <tr class="hover:bg-slate-50 transition">
+                            <td class="px-5 py-3.5 font-bold text-slate-900">
+                                <div class="flex items-center gap-2">
+                                    <span class="w-3 h-3 rounded-full shrink-0 border border-slate-200" style="background: {{ st.primary_color }};"></span>
+                                    <span>{{ st.state_name }}</span>
+                                </div>
+                            </td>
+                            <td class="px-5 py-3.5">
+                                <span class="font-semibold text-slate-800 block">{{ st.scheme_title or 'Default Portal Title' }}</span>
+                                <div class="flex items-center gap-1.5 mt-1 text-[10px]">
+                                    <span class="px-1.5 py-0.5 rounded font-bold {% if st.has_logo %}bg-emerald-50 text-emerald-700{% else %}bg-slate-100 text-slate-400{% endif %}">
+                                        {{ 'Logo Uploaded' if st.has_logo else 'No Logo' }}
+                                    </span>
+                                    <span class="px-1.5 py-0.5 rounded font-bold {% if st.has_banner %}bg-emerald-50 text-emerald-700{% else %}bg-slate-100 text-slate-400{% endif %}">
+                                        {{ 'Banner Uploaded' if st.has_banner else 'No Banner' }}
+                                    </span>
+                                </div>
+                            </td>
+                            <td class="px-5 py-3.5 text-center font-black text-indigo-600 text-sm">{{ st.total_programs }}</td>
+                            <td class="px-5 py-3.5 text-center font-black text-slate-900 text-sm">{{ st.total_students }}</td>
+                            <td class="px-5 py-3.5 text-center font-bold text-emerald-600">{{ st.assigned_students }}</td>
+                            <td class="px-5 py-3.5 text-center">
+                                {% if st.unassigned_students > 0 %}
+                                <a href="/department?tab=students&state_filter={{ st.state_name }}&unassigned_only=1" class="px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 font-bold hover:bg-amber-100">
+                                    {{ st.unassigned_students }} Unassigned
+                                </a>
+                                {% else %}
+                                <span class="text-slate-400">0</span>
+                                {% endif %}
+                            </td>
+                            <td class="px-5 py-3.5 text-right whitespace-nowrap">
+                                <a href="/department?tab=state-programs&state_filter={{ st.state_name }}" class="px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 font-bold hover:bg-indigo-100 transition mr-1">
+                                    Dashboard
+                                </a>
+                                {% if is_admin(user) %}
+                                <a href="/department?tab=state-schemes&state_filter={{ st.state_name }}" class="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 font-bold hover:bg-slate-200 transition">
+                                    Configure
+                                </a>
+                                {% endif %}
+                            </td>
+                        </tr>
+                        {% else %}
+                        <tr>
+                            <td colspan="7" class="px-5 py-10 text-center text-slate-400 text-xs">
+                                No states have mapped programs or registered students yet. Super Admin can map courses to states under <strong>State Schemes &amp; Branding</strong>.
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <!-- Dashboard B: Program-Wise Breakdown per State (Total Students in each Program) -->
+        <div class="bg-white rounded-3xl border border-slate-200/80 shadow-sm overflow-hidden">
+            <div class="p-5 border-b border-slate-100">
+                <h3 class="font-bold text-slate-900 text-sm">2. State Program-Wise Breakdown (Total Students in Each Program)</h3>
+                <p class="text-xs text-slate-500">Granular view of every state-mapped course/scheme and learner enrollment counts.</p>
+            </div>
+            <div class="overflow-x-auto">
+                <table class="min-w-full divide-y divide-slate-200 text-left text-xs">
+                    <thead class="bg-slate-50 text-[11px] font-bold text-slate-500 uppercase tracking-wider">
+                        <tr>
+                            <th class="px-5 py-3.5">State</th>
+                            <th class="px-5 py-3.5">Program / Course</th>
+                            <th class="px-5 py-3.5">Department</th>
+                            <th class="px-5 py-3.5">Instructor</th>
+                            <th class="px-5 py-3.5 text-center">Students (State)</th>
+                            <th class="px-5 py-3.5 text-center">Total Enrolled in Program</th>
+                            <th class="px-5 py-3.5 text-center">Active (7d)</th>
+                            <th class="px-5 py-3.5 text-center">Completion Rate</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                        {% for pr in state_program_analytics.program_breakdown %}
+                        <tr class="hover:bg-slate-50 transition">
+                            <td class="px-5 py-3.5 font-bold text-slate-800 whitespace-nowrap">{{ pr.state_name }}</td>
+                            <td class="px-5 py-3.5">
+                                <span class="font-mono text-[10px] font-bold text-indigo-600 block">{{ pr.course_code }}</span>
+                                <span class="font-bold text-slate-900">{{ pr.course_title }}</span>
+                            </td>
+                            <td class="px-5 py-3.5 text-slate-600">{{ pr.department }}</td>
+                            <td class="px-5 py-3.5 text-slate-600">{{ pr.teacher_name or 'Admin' }}</td>
+                            <td class="px-5 py-3.5 text-center font-black text-indigo-700 text-sm">{{ pr.state_enrolled_students }}</td>
+                            <td class="px-5 py-3.5 text-center font-bold text-slate-800">{{ pr.total_enrolled_in_program }}</td>
+                            <td class="px-5 py-3.5 text-center font-bold text-emerald-600">{{ pr.active_students }}</td>
+                            <td class="px-5 py-3.5 text-center">
+                                <span class="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-bold">{{ pr.completion_rate }}%</span>
+                            </td>
+                        </tr>
+                        {% else %}
+                        <tr>
+                            <td colspan="8" class="px-5 py-10 text-center text-slate-400 text-xs">
+                                No programs mapped to states yet.
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <!-- =================================================================== -->
+    <!-- TAB: SUPER ADMIN STATE SCHEMES, MAPPING & BRANDING                  -->
+    <!-- =================================================================== -->
+    {% if is_admin(user) %}
+    <div id="tab-state-schemes" class="tab-content hidden space-y-6">
+        <div class="bg-white rounded-3xl border border-slate-200/80 p-6 sm:p-8 shadow-sm space-y-4">
+            <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-4 border-b border-slate-100 pb-4">
+                <div>
+                    <div class="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-indigo-50 text-indigo-700 text-xs font-semibold mb-2">
+                        <i class="fa-solid fa-landmark-flag"></i>
+                        <span>Super Admin Control &bull; State Schemes Administration</span>
+                    </div>
+                    <h2 class="text-2xl font-bold text-slate-900 tracking-tight">State Course Mapping &amp; Branding Manager</h2>
+                    <p class="text-xs sm:text-sm text-slate-500 mt-1 max-w-3xl">
+                        Select any Indian State to map state-specific courses (e.g. UPSC for Punjab, IITJEE for Uttarakhand, Foreign Language for Maharashtra) and customize its Banner, Logo, and Colour Scheme. <strong>Unuploaded logos or banners remain hidden from students.</strong>
+                    </p>
+                </div>
+                <div class="min-w-[240px]">
+                    <label class="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">Select State to Administer</label>
+                    <select id="adminStateSelector" onchange="loadStateSchemePanel(this.value)"
+                        class="w-full px-3.5 py-2.5 border border-indigo-300 bg-indigo-50/40 rounded-xl text-sm font-bold text-slate-900 focus:ring-2 focus:ring-indigo-500">
+                        {% for st in indian_states %}
+                        <option value="{{ st }}" {% if (state_filter and state_filter == st) or (not state_filter or state_filter == 'all') and st == 'Punjab' %}selected{% endif %}>{{ st }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+            </div>
+
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <!-- Card 1: Map Courses to Selected State -->
+                <form action="/department/states/map-courses" method="POST" class="p-5 bg-slate-50 border border-slate-200 rounded-2xl space-y-4 flex flex-col justify-between">
+                    <div class="space-y-3">
+                        <input type="hidden" name="state_name" id="mapCoursesStateInput" value="">
+                        <div class="flex items-center justify-between">
+                            <h3 class="font-bold text-slate-900 text-sm flex items-center gap-2">
+                                <i class="fa-solid fa-diagram-project text-indigo-600"></i>
+                                <span>Map Programs / Courses to <span class="selectedStateLabel text-indigo-700">State</span></span>
+                            </h3>
+                        </div>
+                        <p class="text-xs text-slate-500">Only courses checked below will be available for students signing up from <strong class="selectedStateLabel">this state</strong>.</p>
+
+                        <div class="max-h-72 overflow-y-auto divide-y divide-slate-200 bg-white border border-slate-200 rounded-xl">
+                            {% for c in all_courses %}
+                            <label class="flex items-center justify-between p-3 hover:bg-indigo-50/40 cursor-pointer text-xs">
+                                <div class="flex items-center gap-3">
+                                    <input type="checkbox" name="course_ids" value="{{ c.id }}" class="state-course-checkbox w-4 h-4 text-indigo-600 rounded">
+                                    <div>
+                                        <span class="font-mono font-bold text-indigo-600 text-[10px] mr-1">{{ c.code }}</span>
+                                        <span class="font-bold text-slate-900">{{ c.title }}</span>
+                                        <span class="block text-[10px] text-slate-400">Dept: {{ c.department }}</span>
+                                    </div>
+                                </div>
+                            </label>
+                            {% else %}
+                            <div class="p-6 text-center text-slate-400 text-xs">No published courses available. Create a course first.</div>
+                            {% endfor %}
+                        </div>
+                    </div>
+
+                    <button type="submit" class="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl transition shadow-sm cursor-pointer">
+                        <i class="fa-solid fa-check mr-1"></i> Save Course Mapping for <span class="selectedStateLabel">State</span>
+                    </button>
+                </form>
+
+                <!-- Card 2: State Branding (Separate Banner, Logo, Colour Scheme) -->
+                <form action="/department/states/branding" method="POST" enctype="multipart/form-data" class="p-5 bg-slate-50 border border-slate-200 rounded-2xl space-y-4">
+                    <input type="hidden" name="state_name" id="brandingStateInput" value="">
+                    <input type="hidden" name="clear_banner" id="clearBannerInput" value="0">
+                    <input type="hidden" name="clear_logo" id="clearLogoInput" value="0">
+
+                    <h3 class="font-bold text-slate-900 text-sm flex items-center gap-2">
+                        <i class="fa-solid fa-palette text-purple-600"></i>
+                        <span>Banner, Logo &amp; Colour Scheme for <span class="selectedStateLabel text-purple-700">State</span></span>
+                    </h3>
+
+                    <div class="space-y-3 text-xs">
+                        <div>
+                            <label class="block font-bold text-slate-700 mb-1">State Scheme / Portal Title</label>
+                            <input type="text" name="scheme_title" id="stateSchemeTitle" placeholder="e.g. Punjab UPSC Mission Portal"
+                                class="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white text-xs focus:ring-2 focus:ring-indigo-500">
+                        </div>
+
+                        <div class="grid grid-cols-2 gap-3">
+                            <div>
+                                <label class="block font-bold text-slate-700 mb-1">Primary Theme Colour</label>
+                                <div class="flex items-center gap-2 bg-white border border-slate-300 rounded-xl px-2.5 py-1.5">
+                                    <input type="color" name="primary_color" id="statePrimaryColor" value="#4f46e5" class="w-8 h-6 rounded cursor-pointer border-0">
+                                    <span id="statePrimaryHex" class="font-mono text-[11px] text-slate-600">#4f46e5</span>
+                                </div>
+                            </div>
+                            <div>
+                                <label class="block font-bold text-slate-700 mb-1">Secondary Accent Colour</label>
+                                <div class="flex items-center gap-2 bg-white border border-slate-300 rounded-xl px-2.5 py-1.5">
+                                    <input type="color" name="secondary_color" id="stateSecondaryColor" value="#06b6d4" class="w-8 h-6 rounded cursor-pointer border-0">
+                                    <span id="stateSecondaryHex" class="font-mono text-[11px] text-slate-600">#06b6d4</span>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div class="p-3 bg-white border border-slate-200 rounded-xl space-y-2">
+                                <div class="flex items-center justify-between">
+                                    <span class="font-bold text-slate-700">State Logo Upload</span>
+                                    <button type="button" onclick="document.getElementById('clearLogoInput').value='1'; document.getElementById('stateLogoPreview').innerHTML='<span class=\'text-amber-600\'>Will be removed on save</span>';" class="text-[10px] text-red-600 hover:underline font-bold">Clear</button>
+                                </div>
+                                <div id="stateLogoPreview" class="text-[11px] text-slate-400">No logo uploaded (hidden from students)</div>
+                                <input type="file" name="logo_file" accept=".png,.jpg,.jpeg,.webp,.svg" class="w-full text-[11px]">
+                            </div>
+                            <div class="p-3 bg-white border border-slate-200 rounded-xl space-y-2">
+                                <div class="flex items-center justify-between">
+                                    <span class="font-bold text-slate-700">State Banner Upload</span>
+                                    <button type="button" onclick="document.getElementById('clearBannerInput').value='1'; document.getElementById('stateBannerPreview').innerHTML='<span class=\'text-amber-600\'>Will be removed on save</span>';" class="text-[10px] text-red-600 hover:underline font-bold">Clear</button>
+                                </div>
+                                <div id="stateBannerPreview" class="text-[11px] text-slate-400">No banner uploaded (hidden from students)</div>
+                                <input type="file" name="banner_file" accept=".png,.jpg,.jpeg,.webp" class="w-full text-[11px]">
+                            </div>
+                        </div>
+
+                        <div>
+                            <label class="block font-bold text-slate-700 mb-1">State Student Welcome Message (Optional)</label>
+                            <textarea name="welcome_message" id="stateWelcomeMessage" rows="2" placeholder="Custom welcome note displayed to learners in this state..."
+                                class="w-full px-3 py-2 border border-slate-300 rounded-xl bg-white text-xs focus:ring-2 focus:ring-indigo-500"></textarea>
+                        </div>
+                    </div>
+
+                    <button type="submit" class="w-full py-2.5 bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs rounded-xl transition shadow-sm cursor-pointer">
+                        <i class="fa-solid fa-floppy-disk mr-1"></i> Save Branding &amp; Colour Scheme
+                    </button>
+                </form>
+            </div>
+        </div>
+
+        <!-- Global Pool: Students with NO Course Assigned ("My course is not listed") -->
+        <div class="bg-white rounded-3xl border border-amber-200/80 p-6 shadow-sm space-y-4">
+            <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 border-b border-amber-100 pb-3">
+                <div>
+                    <h3 class="text-base font-bold text-slate-900 flex items-center gap-2">
+                        <i class="fa-solid fa-users-between-lines text-amber-600"></i>
+                        <span>Unassigned Students in Global Pool ({{ unassigned_total }})</span>
+                    </h3>
+                    <p class="text-xs text-slate-500">Students who signed up with <strong>"My course is not listed"</strong> or currently have zero courses assigned.</p>
+                </div>
+                <a href="/department?tab=students&unassigned_only=1" class="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-xs font-bold transition">
+                    Filter Full Student Pool &rarr;
+                </a>
+            </div>
+            <div class="overflow-x-auto">
+                <table class="min-w-full divide-y divide-slate-200 text-left text-xs">
+                    <thead class="bg-amber-50/60 text-[11px] font-bold text-amber-900 uppercase tracking-wider">
+                        <tr>
+                            <th class="px-4 py-3">Student ID</th>
+                            <th class="px-4 py-3">Name &amp; Email</th>
+                            <th class="px-4 py-3">State &amp; District</th>
+                            <th class="px-4 py-3">Signup Note</th>
+                            <th class="px-4 py-3 text-right">Assign Course</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                        {% for us in unassigned_students[:25] %}
+                        <tr class="hover:bg-amber-50/20">
+                            <td class="px-4 py-3 font-mono font-bold text-indigo-600">{{ us.user_id }}</td>
+                            <td class="px-4 py-3">
+                                <span class="font-bold text-slate-900 block">{{ us.full_name }}</span>
+                                <span class="text-[11px] text-slate-500">{{ us.email or '—' }}</span>
+                            </td>
+                            <td class="px-4 py-3 text-slate-700 font-semibold">
+                                {{ us.state or 'Not Specified' }}{% if us.district %}, {{ us.district }}{% endif %}
+                            </td>
+                            <td class="px-4 py-3">
+                                {% if us.signup_course_unlisted %}
+                                <span class="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 font-bold text-[10px]">Chose: My course is not listed</span>
+                                {% else %}
+                                <span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-bold text-[10px]">No Course Assigned</span>
+                                {% endif %}
+                            </td>
+                            <td class="px-4 py-3 text-right">
+                                <button onclick="openAssignCourseModalWithStudent('{{ us.user_id }}')" class="px-3 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[11px] font-bold transition">
+                                    Assign Course
+                                </button>
+                            </td>
+                        </tr>
+                        {% else %}
+                        <tr>
+                            <td colspan="5" class="px-4 py-6 text-center text-slate-400">All students currently have at least one assigned course.</td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+    {% endif %}
 </div>
 
 <!-- ========================================================= -->
@@ -4142,7 +4536,15 @@ switchTab(initialTab);
 const alertBox = document.getElementById('statusAlert');
 const alertText = document.getElementById('statusAlertText');
 
-if (urlParams.has('teacher_added')) {
+if (urlParams.has('state_saved')) {
+    alertBox.classList.remove('hidden');
+    alertBox.className = "mb-6 p-4 rounded-2xl border bg-emerald-50 border-emerald-200 text-xs text-emerald-800 flex items-center justify-between";
+    alertText.innerHTML = '<i class="fa-solid fa-circle-check mr-2 text-emerald-600"></i> State courses & schemes mapping saved successfully!';
+} else if (urlParams.has('branding_saved')) {
+    alertBox.classList.remove('hidden');
+    alertBox.className = "mb-6 p-4 rounded-2xl border bg-purple-50 border-purple-200 text-xs text-purple-800 flex items-center justify-between";
+    alertText.innerHTML = '<i class="fa-solid fa-palette mr-2 text-purple-600"></i> State banner, logo, and colour scheme updated successfully!';
+} else if (urlParams.has('teacher_added')) {
     alertBox.classList.remove('hidden');
     alertBox.className = "mb-6 p-4 rounded-2xl border bg-emerald-50 border-emerald-200 text-xs text-emerald-800 flex items-center justify-between";
     alertText.innerHTML = '<i class="fa-solid fa-circle-check mr-2 text-emerald-600"></i> New faculty member created successfully!';
@@ -5095,5 +5497,71 @@ async function openStudentProfileModal(studentId) {
 function closeStudentProfileModal() {
     document.getElementById('studentProfileModal')?.classList.add('hidden');
 }
+
+// --- Super Admin State Schemes & Branding Manager ---
+async function loadStateSchemePanel(stateName) {
+    if (!stateName) return;
+    document.querySelectorAll('.selectedStateLabel').forEach(el => { el.innerText = stateName; });
+    const mapIn = document.getElementById('mapCoursesStateInput');
+    const brandIn = document.getElementById('brandingStateInput');
+    if (mapIn) mapIn.value = stateName;
+    if (brandIn) brandIn.value = stateName;
+    if (document.getElementById('clearBannerInput')) document.getElementById('clearBannerInput').value = '0';
+    if (document.getElementById('clearLogoInput')) document.getElementById('clearLogoInput').value = '0';
+
+    try {
+        const res = await fetch('/api/department/states/' + encodeURIComponent(stateName) + '/config');
+        if (!res.ok) return;
+        const data = await res.json();
+        const cfg = data.config || {};
+        const mappedIds = new Set((data.mapped_course_ids || []).map(String));
+
+        document.querySelectorAll('.state-course-checkbox').forEach(cb => {
+            cb.checked = mappedIds.has(String(cb.value));
+        });
+
+        const titleEl = document.getElementById('stateSchemeTitle');
+        if (titleEl) titleEl.value = cfg.scheme_title || '';
+
+        const pCol = cfg.primary_color || '#4f46e5';
+        const sCol = cfg.secondary_color || '#06b6d4';
+        if (document.getElementById('statePrimaryColor')) document.getElementById('statePrimaryColor').value = pCol;
+        if (document.getElementById('statePrimaryHex')) document.getElementById('statePrimaryHex').innerText = pCol;
+        if (document.getElementById('stateSecondaryColor')) document.getElementById('stateSecondaryColor').value = sCol;
+        if (document.getElementById('stateSecondaryHex')) document.getElementById('stateSecondaryHex').innerText = sCol;
+        if (document.getElementById('stateWelcomeMessage')) document.getElementById('stateWelcomeMessage').value = cfg.welcome_message || '';
+
+        const logoPrev = document.getElementById('stateLogoPreview');
+        if (logoPrev) {
+            logoPrev.innerHTML = cfg.logo_url
+                ? `<img src="${cfg.logo_url}" class="h-10 max-w-[120px] object-contain rounded border border-slate-200 p-1 bg-slate-50">`
+                : '<span class="text-slate-400">No logo uploaded (hidden from students)</span>';
+        }
+        const bannerPrev = document.getElementById('stateBannerPreview');
+        if (bannerPrev) {
+            bannerPrev.innerHTML = cfg.banner_url
+                ? `<img src="${cfg.banner_url}" class="h-12 w-full object-cover rounded border border-slate-200">`
+                : '<span class="text-slate-400">No banner uploaded (hidden from students)</span>';
+        }
+    } catch (e) {
+        console.warn('Could not load state scheme panel:', e);
+    }
+}
+
+document.getElementById('statePrimaryColor')?.addEventListener('input', (e) => {
+    const hexEl = document.getElementById('statePrimaryHex');
+    if (hexEl) hexEl.innerText = e.target.value;
+});
+document.getElementById('stateSecondaryColor')?.addEventListener('input', (e) => {
+    const hexEl = document.getElementById('stateSecondaryHex');
+    if (hexEl) hexEl.innerText = e.target.value;
+});
+
+document.addEventListener('DOMContentLoaded', () => {
+    const stateSel = document.getElementById('adminStateSelector');
+    if (stateSel && stateSel.value) {
+        loadStateSchemePanel(stateSel.value);
+    }
+});
 </script>
 {% endblock %}

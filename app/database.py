@@ -141,6 +141,7 @@ def init_db():
             "phone": "TEXT",
             "bio": "TEXT",
             "is_super_admin": "INTEGER DEFAULT 0",
+            "signup_course_unlisted": "INTEGER DEFAULT 0",
             "last_active_at": "TIMESTAMP"
         }
         for col, col_type in new_cols.items():
@@ -691,11 +692,40 @@ def init_db():
         # Remove any legacy Firebase auth settings
         cursor.execute("DELETE FROM system_settings WHERE key LIKE 'firebase_%'")
 
+        # State Schemes, Branding & State-Course Mapping Tables
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS state_configs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            state_name TEXT UNIQUE NOT NULL,
+            scheme_title TEXT,
+            banner_url TEXT,
+            logo_url TEXT,
+            primary_color TEXT DEFAULT '#4f46e5',
+            secondary_color TEXT DEFAULT '#06b6d4',
+            welcome_message TEXT,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        """)
+
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS state_courses (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            state_name TEXT NOT NULL,
+            course_id INTEGER NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(state_name, course_id),
+            FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE
+        );
+        """)
+
         # Create scale performance indexes across all relational tables (7,000+ students, 2,000-3,000 concurrent users)
         perf_indexes = [
             "CREATE INDEX IF NOT EXISTS idx_users_role_active ON users(role, last_active_at);",
             "CREATE INDEX IF NOT EXISTS idx_users_role_dept ON users(role, department);",
             "CREATE INDEX IF NOT EXISTS idx_users_role_uid ON users(role, user_id);",
+            "CREATE INDEX IF NOT EXISTS idx_users_state_role ON users(state, role);",
+            "CREATE INDEX IF NOT EXISTS idx_state_courses_state ON state_courses(state_name, course_id);",
+            "CREATE INDEX IF NOT EXISTS idx_state_courses_course ON state_courses(course_id, state_name);",
             "CREATE INDEX IF NOT EXISTS idx_users_email_nocase ON users(email COLLATE NOCASE);",
             "CREATE INDEX IF NOT EXISTS idx_users_uid_nocase ON users(user_id COLLATE NOCASE);",
             "CREATE INDEX IF NOT EXISTS idx_enrollments_user_course ON enrollments(user_id, course_id);",
@@ -2060,6 +2090,330 @@ def get_admin_pending_mentoring_sessions() -> list:
             ORDER BY CASE WHEN ms.status = 'pending_admin_assignment' THEN 0 ELSE 1 END, ms.created_at DESC
         """)
         return [dict(r) for r in cursor.fetchall()]
+
+
+# ===================================================================
+# STATE SCHEMES, BRANDING, COURSE MAPPING & STATE-PROGRAM DASHBOARDS
+# ===================================================================
+
+def get_state_config(state_name: Optional[str]) -> Optional[dict]:
+    """Returns uploaded branding, colors, and scheme details for a given state (cached)."""
+    if not state_name or not str(state_name).strip():
+        return None
+    clean_state = str(state_name).strip()
+    cache_key = f"state_cfg:{clean_state.lower()}"
+    cached = settings_cache.get(cache_key)
+    if cached is not None:
+        return dict(cached) if cached else None
+
+    with get_read_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM state_configs WHERE state_name = ? COLLATE NOCASE", (clean_state,))
+        row = cursor.fetchone()
+        data = dict(row) if row else {}
+        settings_cache.set(cache_key, data, ttl=15.0)
+        return dict(data) if data else None
+
+
+def get_all_state_configs() -> dict:
+    """Returns a dictionary mapping lowercase/exact state names to their branding configs."""
+    with get_read_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM state_configs ORDER BY state_name ASC")
+        return {r["state_name"]: dict(r) for r in cursor.fetchall()}
+
+
+def upsert_state_config(
+    state_name: str,
+    scheme_title: Optional[str] = None,
+    banner_url: Optional[str] = None,
+    logo_url: Optional[str] = None,
+    primary_color: Optional[str] = None,
+    secondary_color: Optional[str] = None,
+    welcome_message: Optional[str] = None,
+    clear_banner: bool = False,
+    clear_logo: bool = False,
+    admin_user_id: Optional[int] = None
+) -> dict:
+    """Creates or updates per-state branding (banner, logo, color scheme). Empty media remains hidden from students."""
+    clean_state = state_name.strip()
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM state_configs WHERE state_name = ? COLLATE NOCASE", (clean_state,))
+        existing = cursor.fetchone()
+
+        final_banner = "" if clear_banner else (banner_url if banner_url is not None else (existing["banner_url"] if existing else ""))
+        final_logo = "" if clear_logo else (logo_url if logo_url is not None else (existing["logo_url"] if existing else ""))
+        final_title = scheme_title.strip() if scheme_title is not None else (existing["scheme_title"] if existing else "")
+        final_primary = primary_color.strip() if primary_color and primary_color.strip() else (existing["primary_color"] if existing else "#4f46e5")
+        final_secondary = secondary_color.strip() if secondary_color and secondary_color.strip() else (existing["secondary_color"] if existing else "#06b6d4")
+        final_welcome = welcome_message.strip() if welcome_message is not None else (existing["welcome_message"] if existing else "")
+
+        if existing:
+            cursor.execute("""
+                UPDATE state_configs
+                SET scheme_title = ?, banner_url = ?, logo_url = ?, primary_color = ?, secondary_color = ?, welcome_message = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+            """, (final_title, final_banner, final_logo, final_primary, final_secondary, final_welcome, existing["id"]))
+        else:
+            cursor.execute("""
+                INSERT INTO state_configs (state_name, scheme_title, banner_url, logo_url, primary_color, secondary_color, welcome_message)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (clean_state, final_title, final_banner, final_logo, final_primary, final_secondary, final_welcome))
+
+        if admin_user_id:
+            log_audit(admin_user_id, "UPDATE_STATE_BRANDING", "state_configs", clean_state, f"Updated branding & color scheme for {clean_state}", conn=conn)
+
+    settings_cache.delete(f"state_cfg:{clean_state.lower()}")
+    return get_state_config(clean_state) or {}
+
+
+def get_courses_for_state(state_name: str) -> list:
+    """Returns all active published courses mapped to a specific state."""
+    if not state_name or not state_name.strip():
+        return []
+    with get_read_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT c.id, c.title, c.code, c.department, c.subject, c.description, c.thumbnail_url,
+                   u.full_name as teacher_name
+            FROM state_courses sc
+            JOIN courses c ON sc.course_id = c.id
+            LEFT JOIN users u ON c.teacher_id = u.id
+            WHERE sc.state_name = ? COLLATE NOCASE
+              AND c.is_published = 1 AND c.status = 'published' AND c.deleted_at IS NULL
+            ORDER BY c.title ASC
+        """, (state_name.strip(),))
+        return [dict(r) for r in cursor.fetchall()]
+
+
+def set_state_courses(state_name: str, course_ids: list, admin_user_id: Optional[int] = None) -> list:
+    """Maps a list of courses (programs/schemes) to a specific state."""
+    clean_state = state_name.strip()
+    valid_ids = []
+    for cid in course_ids:
+        try:
+            valid_ids.append(int(cid))
+        except (ValueError, TypeError):
+            continue
+
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("INSERT OR IGNORE INTO state_configs (state_name) VALUES (?)", (clean_state,))
+        cursor.execute("DELETE FROM state_courses WHERE state_name = ? COLLATE NOCASE", (clean_state,))
+        for cid in sorted(set(valid_ids)):
+            cursor.execute("INSERT OR IGNORE INTO state_courses (state_name, course_id) VALUES (?, ?)", (clean_state, cid))
+        if admin_user_id:
+            log_audit(admin_user_id, "MAP_STATE_COURSES", "state_courses", clean_state, f"Mapped {len(set(valid_ids))} courses to state '{clean_state}'", conn=conn)
+
+    settings_cache.delete(f"state_cfg:{clean_state.lower()}")
+    return get_courses_for_state(clean_state)
+
+
+def get_course_states_map() -> dict:
+    """Returns {course_id: [state_name, ...]} across all courses."""
+    with get_read_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT course_id, state_name FROM state_courses ORDER BY state_name ASC")
+        res = {}
+        for r in cursor.fetchall():
+            res.setdefault(r["course_id"], []).append(r["state_name"])
+        return res
+
+
+def map_course_to_states(course_id: int, state_names: list, admin_user_id: Optional[int] = None) -> None:
+    """Maps a course to one or multiple states (from Course Editor / Course Creation)."""
+    clean_states = sorted({s.strip() for s in state_names if s and s.strip()})
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM state_courses WHERE course_id = ?", (course_id,))
+        for st in clean_states:
+            cursor.execute("INSERT OR IGNORE INTO state_configs (state_name) VALUES (?)", (st,))
+            cursor.execute("INSERT OR IGNORE INTO state_courses (state_name, course_id) VALUES (?, ?)", (st, course_id))
+        if admin_user_id:
+            log_audit(admin_user_id, "COURSE_STATE_MAP", "courses", str(course_id), f"Mapped course #{course_id} to states: {', '.join(clean_states) or 'None'}", conn=conn)
+
+
+def get_state_program_analytics(state_filter: Optional[str] = None) -> dict:
+    """
+    Computes State & Program-wise Dashboard metrics:
+      - Per-state total programs, total students, assigned vs unassigned (global pool) students, branding status
+      - Per-state x program enrollment counts, active students, completions, average quiz scores
+    """
+    clean_filter = state_filter.strip() if state_filter and state_filter.strip() and state_filter != "all" else None
+
+    with get_read_db() as conn:
+        cursor = conn.cursor()
+
+        # Collect all active states (present in state_configs, state_courses, or users.state)
+        cursor.execute("""
+            SELECT DISTINCT state_name FROM (
+                SELECT state_name FROM state_configs
+                UNION
+                SELECT state_name FROM state_courses
+                UNION
+                SELECT TRIM(state) as state_name FROM users WHERE role = 'student' AND state IS NOT NULL AND TRIM(state) != ''
+            )
+            ORDER BY state_name ASC
+        """)
+        all_active_states = [r[0] for r in cursor.fetchall() if r[0]]
+        if clean_filter and clean_filter not in all_active_states:
+            target_states = [clean_filter]
+        elif clean_filter:
+            target_states = [clean_filter]
+        else:
+            target_states = all_active_states
+
+        configs = get_all_state_configs()
+
+        # Program counts by state
+        cursor.execute("""
+            SELECT sc.state_name, COUNT(DISTINCT sc.course_id) as total_programs
+            FROM state_courses sc
+            JOIN courses c ON sc.course_id = c.id
+            WHERE c.is_published = 1 AND c.status = 'published' AND c.deleted_at IS NULL
+            GROUP BY sc.state_name
+        """)
+        prog_count_map = {r["state_name"]: r["total_programs"] for r in cursor.fetchall()}
+
+        # Student totals & unassigned totals by state
+        cursor.execute("""
+            SELECT TRIM(u.state) as state_name,
+                   COUNT(*) as total_students,
+                   SUM(CASE WHEN EXISTS (
+                       SELECT 1 FROM enrollments e JOIN courses c ON e.course_id = c.id
+                       WHERE e.user_id = u.id AND c.status != 'deleted'
+                   ) THEN 1 ELSE 0 END) as assigned_students,
+                   SUM(CASE WHEN NOT EXISTS (
+                       SELECT 1 FROM enrollments e JOIN courses c ON e.course_id = c.id
+                       WHERE e.user_id = u.id AND c.status != 'deleted'
+                   ) THEN 1 ELSE 0 END) as unassigned_students
+            FROM users u
+            WHERE u.role = 'student' AND u.state IS NOT NULL AND TRIM(u.state) != ''
+            GROUP BY TRIM(u.state)
+        """)
+        student_stats_map = {r["state_name"]: dict(r) for r in cursor.fetchall()}
+
+        state_summaries = []
+        for st_name in target_states:
+            cfg = configs.get(st_name, {})
+            st_stats = student_stats_map.get(st_name, {"total_students": 0, "assigned_students": 0, "unassigned_students": 0})
+            state_summaries.append({
+                "state_name": st_name,
+                "scheme_title": cfg.get("scheme_title") or "",
+                "has_banner": bool(cfg.get("banner_url")),
+                "banner_url": cfg.get("banner_url") or "",
+                "has_logo": bool(cfg.get("logo_url")),
+                "logo_url": cfg.get("logo_url") or "",
+                "primary_color": cfg.get("primary_color") or "#4f46e5",
+                "secondary_color": cfg.get("secondary_color") or "#06b6d4",
+                "total_programs": prog_count_map.get(st_name, 0),
+                "total_students": st_stats["total_students"] or 0,
+                "assigned_students": st_stats["assigned_students"] or 0,
+                "unassigned_students": st_stats["unassigned_students"] or 0
+            })
+
+        # State x Program breakdown (every mapped course + enrolled student count in that state/program)
+        prog_where = "WHERE c.status != 'deleted'"
+        prog_params = []
+        if clean_filter:
+            prog_where += " AND sc.state_name = ? COLLATE NOCASE"
+            prog_params.append(clean_filter)
+
+        cursor.execute(f"""
+            SELECT sc.state_name,
+                   c.id as course_id, c.code as course_code, c.title as course_title,
+                   c.department, c.subject, u_t.full_name as teacher_name,
+                   COUNT(DISTINCT CASE WHEN u_s.role = 'student' AND (TRIM(u_s.state) = sc.state_name COLLATE NOCASE OR u_s.state IS NULL OR TRIM(u_s.state) = '') THEN e.user_id END) as state_enrolled_students,
+                   COUNT(DISTINCT e.user_id) as total_enrolled_in_program,
+                   COUNT(DISTINCT CASE WHEN u_s.last_active_at >= datetime('now', '-7 days') THEN e.user_id END) as active_students,
+                   COUNT(DISTINCT CASE WHEN e.completed_at IS NOT NULL THEN e.user_id END) as completed_students
+            FROM state_courses sc
+            JOIN courses c ON sc.course_id = c.id
+            LEFT JOIN users u_t ON c.teacher_id = u_t.id
+            LEFT JOIN enrollments e ON c.id = e.course_id
+            LEFT JOIN users u_s ON e.user_id = u_s.id
+            {prog_where}
+            GROUP BY sc.state_name, c.id
+            ORDER BY sc.state_name ASC, total_enrolled_in_program DESC, c.title ASC
+        """, tuple(prog_params))
+        program_breakdown = []
+        for r in cursor.fetchall():
+            d = dict(r)
+            tot = d["total_enrolled_in_program"] or 0
+            comp = d["completed_students"] or 0
+            d["completion_rate"] = round((comp / tot * 100), 1) if tot > 0 else 0.0
+            program_breakdown.append(d)
+
+        # Global pool (unassigned students count across platform)
+        cursor.execute("""
+            SELECT COUNT(*)
+            FROM users u
+            WHERE u.role = 'student'
+              AND NOT EXISTS (
+                  SELECT 1 FROM enrollments e JOIN courses c ON e.course_id = c.id
+                  WHERE e.user_id = u.id AND c.status != 'deleted'
+              )
+        """)
+        total_unassigned_global_pool = cursor.fetchone()[0]
+
+        return {
+            "active_states": all_active_states,
+            "selected_state": clean_filter,
+            "state_summaries": state_summaries,
+            "program_breakdown": program_breakdown,
+            "total_active_states": len(all_active_states),
+            "total_mapped_programs": sum(s["total_programs"] for s in state_summaries),
+            "total_state_students": sum(s["total_students"] for s in state_summaries),
+            "total_unassigned_global_pool": total_unassigned_global_pool
+        }
+
+
+def get_unassigned_global_pool_students(
+    state_filter: Optional[str] = None,
+    search: Optional[str] = None,
+    limit: int = 100,
+    offset: int = 0
+) -> tuple:
+    """Returns (total_count, student_rows) for students who currently have NO course assigned."""
+    where_clauses = [
+        "u.role = 'student'",
+        """NOT EXISTS (
+            SELECT 1 FROM enrollments e JOIN courses c ON e.course_id = c.id
+            WHERE e.user_id = u.id AND c.status != 'deleted'
+        )"""
+    ]
+    params = []
+    if state_filter and state_filter != "all":
+        where_clauses.append("TRIM(u.state) = ? COLLATE NOCASE")
+        params.append(state_filter.strip())
+    if search and search.strip():
+        q = f"%{search.strip()}%"
+        where_clauses.append("(u.full_name LIKE ? OR u.user_id LIKE ? OR u.email LIKE ? OR u.state LIKE ? OR u.school_name LIKE ?)")
+        params.extend([q, q, q, q, q])
+
+    where_sql = " AND ".join(where_clauses)
+    with get_read_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute(f"SELECT COUNT(*) FROM users u WHERE {where_sql}", tuple(params))
+        total = cursor.fetchone()[0]
+
+        cursor.execute(f"""
+            SELECT u.id, u.user_id, u.full_name, u.email, u.phone, u.department,
+                   COALESCE(u.state, '') as state,
+                   COALESCE(u.district, '') as district,
+                   COALESCE(u.school_name, '') as school_name,
+                   COALESCE(u.guardian_name, '') as guardian_name,
+                   COALESCE(u.signup_course_unlisted, 0) as signup_course_unlisted,
+                   u.created_at
+            FROM users u
+            WHERE {where_sql}
+            ORDER BY u.created_at DESC, u.id DESC
+            LIMIT ? OFFSET ?
+        """, tuple(params + [limit, offset]))
+        rows = [dict(r) for r in cursor.fetchall()]
+        return total, rows
+
 
 
 

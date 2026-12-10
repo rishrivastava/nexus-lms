@@ -1,16 +1,17 @@
 from fastapi import APIRouter, Request, Form, Response, Depends, HTTPException, status, UploadFile, File
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
 from app.templates_config import templates
 from app.database import (
     get_db, get_read_db, UPLOAD_DIR, update_system_settings, log_audit,
-    get_teacher_departments, get_teacher_all_answer_sheets
+    get_teacher_departments, get_teacher_all_answer_sheets,
+    get_courses_for_state, get_state_config
 )
 from app.auth import (
     verify_password, hash_password, create_access_token, get_current_user,
     ADMIN_ROLES, invalidate_user_cache
 )
-from app.cache import record_heartbeat
-from app.utils import normalize_name
+from app.cache import record_heartbeat, analytics_cache
+from app.utils import normalize_name, generate_unique_student_id, INDIAN_STATES
 import os
 import uuid
 import shutil
@@ -74,6 +75,180 @@ async def login_action(
         target_url = "/department"
 
     redirect = RedirectResponse(url=target_url, status_code=303)
+    redirect.set_cookie(
+        key="lms_token",
+        value=token,
+        httponly=True,
+        max_age=60 * 60 * 24 * 7,
+        samesite="lax"
+    )
+    return redirect
+
+
+@router.get("/api/public/states/{state_name}/courses")
+async def api_public_state_courses(state_name: str):
+    """Returns courses/schemes mapped to the selected state for student signup."""
+    courses = get_courses_for_state(state_name)
+    state_cfg = get_state_config(state_name)
+    return JSONResponse({
+        "status": "success",
+        "state": state_name,
+        "courses": courses,
+        "scheme_title": state_cfg.get("scheme_title") if state_cfg else "",
+        "primary_color": state_cfg.get("primary_color") if state_cfg else "#4f46e5"
+    })
+
+
+@router.get("/signup", response_class=HTMLResponse)
+async def student_signup_page(request: Request):
+    """Student-only self-registration portal with state & state-course filtering."""
+    user = get_current_user(request, include_courses=False)
+    if user:
+        if user["role"] == "teacher":
+            return RedirectResponse(url="/teacher", status_code=303)
+        elif user["role"] in ADMIN_ROLES or user["role"] == "dashboard_viewer":
+            return RedirectResponse(url="/department", status_code=303)
+        return RedirectResponse(url="/student", status_code=303)
+    return templates.TemplateResponse("signup.html", {
+        "request": request,
+        "states": INDIAN_STATES,
+        "error": None,
+        "form_data": {}
+    })
+
+
+@router.post("/signup")
+async def student_signup_action(
+    request: Request,
+    full_name: str = Form(...),
+    email: str = Form(...),
+    state: str = Form(...),
+    course_id: str = Form("unlisted"),
+    password: str = Form(...),
+    confirm_password: str = Form(...),
+    phone: str = Form(""),
+    guardian_name: str = Form(""),
+    school_name: str = Form(""),
+    district: str = Form("")
+):
+    """
+    Registers a STUDENT account exclusively:
+      - Selects Indian State -> only courses mapped to that state are eligible.
+      - If 'unlisted' ("My course is not listed") is selected -> student enters Global Pool (0 enrollments)
+        and becomes visible to Super Admin as unassigned.
+    """
+    clean_name = full_name.strip()
+    clean_email = email.strip().lower()
+    clean_state = state.strip()
+    clean_course_sel = (course_id or "unlisted").strip()
+    clean_phone = phone.strip()
+    clean_guardian = guardian_name.strip()
+    clean_school = school_name.strip()
+    clean_district = district.strip()
+
+    form_data = {
+        "full_name": clean_name,
+        "email": clean_email,
+        "state": clean_state,
+        "course_id": clean_course_sel,
+        "phone": clean_phone,
+        "guardian_name": clean_guardian,
+        "school_name": clean_school,
+        "district": clean_district
+    }
+
+    def _err(msg):
+        return templates.TemplateResponse("signup.html", {
+            "request": request,
+            "states": INDIAN_STATES,
+            "error": msg,
+            "form_data": form_data
+        }, status_code=400)
+
+    if not clean_name:
+        return _err("Full Name is required.")
+    if not clean_email or "@" not in clean_email:
+        return _err("A valid email address is required.")
+    if clean_state not in INDIAN_STATES:
+        return _err("Please select a valid Indian State or Union Territory.")
+    if len(password) < 6:
+        return _err("Password must be at least 6 characters long.")
+    if password != confirm_password:
+        return _err("Passwords do not match.")
+
+    selected_course_int = None
+    is_unlisted = (clean_course_sel.lower() == "unlisted" or clean_course_sel == "")
+    if not is_unlisted:
+        try:
+            selected_course_int = int(clean_course_sel)
+        except ValueError:
+            return _err("Invalid course selection.")
+
+    pwd_hash = hash_password(password)
+
+    with get_db() as conn:
+        cursor = conn.cursor()
+
+        # Check email uniqueness
+        cursor.execute("SELECT id FROM users WHERE email = ? COLLATE NOCASE", (clean_email,))
+        if cursor.fetchone():
+            return _err("An account with this email address already exists. Please sign in.")
+
+        dept_name = "Global Pool"
+        if selected_course_int is not None:
+            # Verify course is published AND explicitly mapped to selected state
+            cursor.execute("""
+                SELECT c.id, c.title, c.department
+                FROM state_courses sc
+                JOIN courses c ON sc.course_id = c.id
+                WHERE sc.state_name = ? COLLATE NOCASE
+                  AND c.id = ?
+                  AND c.is_published = 1 AND c.status = 'published' AND c.deleted_at IS NULL
+            """, (clean_state, selected_course_int))
+            course_row = cursor.fetchone()
+            if not course_row:
+                return _err(f"Selected course is not available for {clean_state}. Choose an eligible course or select 'My course is not listed'.")
+            dept_name = course_row["department"] or "Global Pool"
+
+        new_uid = generate_unique_student_id(cursor)
+        cursor.execute("""
+            INSERT INTO users (
+                user_id, full_name, department, email, password_hash, role,
+                must_change_password, guardian_name, school_name, district, state, phone,
+                normalized_name, normalized_guardian, signup_course_unlisted,
+                last_active_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, 'student', 0, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        """, (
+            new_uid, clean_name, dept_name, clean_email, pwd_hash,
+            clean_guardian, clean_school, clean_district, clean_state, clean_phone,
+            normalize_name(clean_name), normalize_name(clean_guardian),
+            1 if is_unlisted else 0
+        ))
+        new_student_int_id = cursor.lastrowid
+
+        if selected_course_int is not None:
+            cursor.execute("INSERT OR IGNORE INTO enrollments (user_id, course_id) VALUES (?, ?)", (new_student_int_id, selected_course_int))
+            log_audit(
+                new_student_int_id,
+                "STUDENT_SELF_SIGNUP",
+                "users",
+                new_uid,
+                f"Student '{clean_name}' signed up in state '{clean_state}' and enrolled in course #{selected_course_int}",
+                conn=conn
+            )
+        else:
+            log_audit(
+                new_student_int_id,
+                "STUDENT_SELF_SIGNUP_GLOBAL_POOL",
+                "users",
+                new_uid,
+                f"Student '{clean_name}' signed up in state '{clean_state}' with 'My course is not listed' (Global Pool)",
+                conn=conn
+            )
+
+    analytics_cache.clear()
+    token = create_access_token({"sub": new_uid, "role": "student"})
+    redirect = RedirectResponse(url="/student", status_code=303)
     redirect.set_cookie(
         key="lms_token",
         value=token,

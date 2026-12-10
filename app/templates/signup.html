@@ -1,0 +1,171 @@
+{% extends "base.html" %}
+
+{% block title %}Student Sign Up - {{ get_branding()['platform_name'] }}{% endblock %}
+
+{% block content %}
+{% set brand = get_branding() %}
+<div class="min-h-[82vh] flex flex-col justify-center py-10 sm:px-6 lg:px-8">
+    <div class="sm:mx-auto sm:w-full sm:max-w-lg text-center px-4">
+        <div class="flex justify-center mb-3">
+            <img src="/static/images/lead_group_logo.png" alt="LEAD Group Logo" class="h-12 sm:h-14 max-w-[220px] object-contain drop-shadow-sm">
+        </div>
+        <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-50 text-indigo-700 text-[11px] font-bold uppercase tracking-wider border border-indigo-100 mb-2">
+            <i class="fa-solid fa-user-graduate"></i>
+            <span>Student Self-Registration</span>
+        </span>
+        <h2 class="text-2xl sm:text-3xl font-extrabold text-slate-900 tracking-tight">Create Your Student Account</h2>
+        <p class="mt-1.5 text-xs text-slate-500 max-w-md mx-auto">
+            Select your State to view available programs &amp; schemes. If your program is not listed, choose <strong>"My course is not listed"</strong> to join the Global Pool.
+        </p>
+    </div>
+
+    <div class="mt-6 sm:mx-auto sm:w-full sm:max-w-lg px-4 sm:px-0">
+        <div class="bg-white py-7 px-6 shadow-xl shadow-slate-100 rounded-2xl border border-slate-200 sm:px-9">
+            {% if error %}
+            <div class="mb-5 p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs sm:text-sm text-red-700 flex items-center space-x-2.5">
+                <i class="fa-solid fa-triangle-exclamation text-red-500 shrink-0"></i>
+                <span>{{ error }}</span>
+            </div>
+            {% endif %}
+
+            <form class="space-y-4" action="/signup" method="POST">
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                        <label for="full_name" class="block text-xs font-bold text-slate-700 mb-1">Full Name *</label>
+                        <input id="full_name" name="full_name" type="text" required value="{{ form_data.full_name or '' }}" placeholder="e.g. Aarav Sharma"
+                            class="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                    </div>
+                    <div>
+                        <label for="email" class="block text-xs font-bold text-slate-700 mb-1">Email Address *</label>
+                        <input id="email" name="email" type="email" required value="{{ form_data.email or '' }}" placeholder="you@example.com"
+                            class="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                        <label for="phone" class="block text-xs font-bold text-slate-700 mb-1">Phone Number</label>
+                        <input id="phone" name="phone" type="text" value="{{ form_data.phone or '' }}" placeholder="+91 98XXXXXXXX"
+                            class="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                    </div>
+                    <div>
+                        <label for="guardian_name" class="block text-xs font-bold text-slate-700 mb-1">Father / Guardian Name</label>
+                        <input id="guardian_name" name="guardian_name" type="text" value="{{ form_data.guardian_name or '' }}" placeholder="Parent / Guardian Name"
+                            class="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                        <label for="school_name" class="block text-xs font-bold text-slate-700 mb-1">School / College / Center</label>
+                        <input id="school_name" name="school_name" type="text" value="{{ form_data.school_name or '' }}" placeholder="Institution Name"
+                            class="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                    </div>
+                    <div>
+                        <label for="district" class="block text-xs font-bold text-slate-700 mb-1">District</label>
+                        <input id="district" name="district" type="text" value="{{ form_data.district or '' }}" placeholder="e.g. Dehradun, Ludhiana"
+                            class="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                    </div>
+                </div>
+
+                <!-- State Selection (Filters Available Courses) -->
+                <div class="p-4 bg-indigo-50/60 border border-indigo-200/80 rounded-2xl space-y-3">
+                    <div>
+                        <label for="stateSelect" class="block text-xs font-bold text-indigo-950 mb-1">
+                            <i class="fa-solid fa-location-dot text-indigo-600 mr-1"></i> Select Your State / UT *
+                        </label>
+                        <select id="stateSelect" name="state" required onchange="loadStateCourses(this.value)"
+                            class="w-full px-3.5 py-2.5 border border-indigo-200 bg-white rounded-xl text-sm text-slate-900 font-semibold focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                            <option value="">-- Choose State / Union Territory --</option>
+                            {% for st in states %}
+                            <option value="{{ st }}" {% if form_data.state == st %}selected{% endif %}>{{ st }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+
+                    <div>
+                        <label for="courseSelect" class="block text-xs font-bold text-indigo-950 mb-1">
+                            <i class="fa-solid fa-book-open text-indigo-600 mr-1"></i> Select Course / Scheme Available in Your State *
+                        </label>
+                        <select id="courseSelect" name="course_id" required
+                            class="w-full px-3.5 py-2.5 border border-indigo-200 bg-white rounded-xl text-sm text-slate-900 font-semibold focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                            <option value="">-- Select your state first --</option>
+                            <option value="unlisted">My course is not listed</option>
+                        </select>
+                        <p id="stateCourseHint" class="text-[11px] text-indigo-700 mt-1.5 leading-snug">
+                            Only programs active in your selected state will be shown. If your course isn't listed, select <strong>My course is not listed</strong> to join the Global Pool.
+                        </p>
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                        <label for="password" class="block text-xs font-bold text-slate-700 mb-1">Create Password *</label>
+                        <input id="password" name="password" type="password" required minlength="6" placeholder="Min. 6 characters"
+                            class="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                    </div>
+                    <div>
+                        <label for="confirm_password" class="block text-xs font-bold text-slate-700 mb-1">Confirm Password *</label>
+                        <input id="confirm_password" name="confirm_password" type="password" required minlength="6" placeholder="Re-enter password"
+                            class="w-full px-3.5 py-2.5 border border-slate-300 rounded-xl text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                    </div>
+                </div>
+
+                <button type="submit"
+                    class="w-full py-2.5 px-4 border border-transparent rounded-xl shadow-sm text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 transition cursor-pointer">
+                    Complete Student Sign Up
+                </button>
+            </form>
+
+            <div class="mt-5 pt-4 border-t border-slate-100 text-center text-xs text-slate-600">
+                Already have an account?
+                <a href="/login" class="font-bold text-indigo-600 hover:text-indigo-800 hover:underline ml-1">Sign In here</a>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+const preselectedCourse = "{{ form_data.course_id or '' }}";
+
+async function loadStateCourses(stateName) {
+    const courseSelect = document.getElementById('courseSelect');
+    const hint = document.getElementById('stateCourseHint');
+    if (!stateName) {
+        courseSelect.innerHTML = '<option value="">-- Select your state first --</option><option value="unlisted">My course is not listed</option>';
+        return;
+    }
+
+    courseSelect.innerHTML = '<option value="">Loading courses for ' + stateName + '...</option>';
+    try {
+        const res = await fetch('/api/public/states/' + encodeURIComponent(stateName) + '/courses');
+        const data = await res.json();
+        const courses = data.courses || [];
+
+        let html = '';
+        if (courses.length > 0) {
+            html += '<option value="">-- Choose a Program in ' + stateName + ' --</option>';
+            for (const c of courses) {
+                const selectedAttr = (String(c.id) === preselectedCourse) ? ' selected' : '';
+                html += `<option value="${c.id}"${selectedAttr}>${c.code}: ${c.title} (${c.department})</option>`;
+            }
+            hint.innerHTML = `<i class="fa-solid fa-circle-check text-emerald-600 mr-1"></i> Found <strong>${courses.length}</strong> course(s) mapped to <strong>${stateName}</strong>. Don't see yours? Choose <strong>My course is not listed</strong>.`;
+        } else {
+            hint.innerHTML = `<i class="fa-solid fa-circle-info text-amber-600 mr-1"></i> No courses are currently mapped to <strong>${stateName}</strong>. Select <strong>My course is not listed</strong> to sign up into the Global Pool.`;
+        }
+        const unlistedSelected = (preselectedCourse === 'unlisted' || courses.length === 0) ? ' selected' : '';
+        html += `<option value="unlisted"${unlistedSelected}>My course is not listed (Join Global Pool)</option>`;
+        courseSelect.innerHTML = html;
+    } catch (err) {
+        courseSelect.innerHTML = '<option value="unlisted" selected>My course is not listed (Join Global Pool)</option>';
+    }
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+    const stEl = document.getElementById('stateSelect');
+    if (stEl && stEl.value) {
+        loadStateCourses(stEl.value);
+    }
+});
+</script>
+{% endblock %}

@@ -9,11 +9,14 @@ from app.database import (
     get_completed_students_without_certificates, get_admin_pending_mentoring_sessions,
     admin_assign_mentoring_teacher, notify_users, toggle_department_ans_writing,
     get_teacher_departments, set_teacher_departments, get_available_courses_for_teacher,
-    assign_teacher_to_course, get_all_answer_sheets_summary
+    assign_teacher_to_course, get_all_answer_sheets_summary,
+    get_state_config, get_all_state_configs, upsert_state_config,
+    get_courses_for_state, set_state_courses, get_course_states_map,
+    get_state_program_analytics, get_unassigned_global_pool_students
 )
-from app.auth import get_current_user, hash_password, ADMIN_ROLES
+from app.auth import get_current_user, hash_password, ADMIN_ROLES, invalidate_user_cache
 from app.cache import analytics_cache
-from app.utils import normalize_name, generate_unique_student_id
+from app.utils import normalize_name, generate_unique_student_id, INDIAN_STATES
 import os
 import csv
 import io
@@ -183,7 +186,9 @@ async def department_dashboard(
     date_range: str = "all",
     page: int = 1,
     page_size: int = 50,
-    search: str = None
+    search: str = None,
+    state_filter: str = None,
+    unassigned_only: int = 0
 ):
     user = require_dept_admin_or_teacher(request)
     page = max(1, page)
@@ -671,16 +676,29 @@ async def department_dashboard(
         # Dedicated Answer Sheet Submissions Summary for Admin Monitoring
         answer_sheets_summary = get_all_answer_sheets_summary(department=selected_dept)
 
-        # Paginated Students Roster Table (optimized for 7,000+ students)
+        # Paginated Students Roster Table (optimized for 7,000+ students + Global Pool unassigned filter)
         search_sql = ""
         search_params = []
         if search and search.strip():
             q = f"%{search.strip()}%"
-            search_sql = " AND (u.full_name LIKE ? OR u.user_id LIKE ? OR u.school_name LIKE ? OR u.district LIKE ? OR u.udise_code LIKE ?)"
-            search_params = [q, q, q, q, q]
+            search_sql = " AND (u.full_name LIKE ? OR u.user_id LIKE ? OR u.school_name LIKE ? OR u.district LIKE ? OR u.udise_code LIKE ? OR u.state LIKE ?)"
+            search_params = [q, q, q, q, q, q]
 
-        count_query = f"SELECT COUNT(*) FROM users u WHERE u.role = 'student'{dept_filter_sql}{search_sql}"
-        cursor.execute(count_query, dept_filter_params + search_params)
+        state_sql = ""
+        state_params = []
+        if state_filter and state_filter != "all":
+            state_sql = " AND TRIM(u.state) = ? COLLATE NOCASE"
+            state_params = [state_filter.strip()]
+
+        unassigned_sql = ""
+        if unassigned_only:
+            unassigned_sql = """ AND NOT EXISTS (
+                SELECT 1 FROM enrollments e_chk JOIN courses c_chk ON e_chk.course_id = c_chk.id
+                WHERE e_chk.user_id = u.id AND c_chk.status != 'deleted'
+            )"""
+
+        count_query = f"SELECT COUNT(*) FROM users u WHERE u.role = 'student'{dept_filter_sql}{state_sql}{unassigned_sql}{search_sql}"
+        cursor.execute(count_query, dept_filter_params + state_params + search_params)
         student_total = cursor.fetchone()[0]
         student_total_pages = max(1, (student_total + page_size - 1) // page_size)
 
@@ -693,6 +711,7 @@ async def department_dashboard(
                 u.email,
                 u.must_change_password,
                 u.last_active_at,
+                COALESCE(u.signup_course_unlisted, 0) as signup_course_unlisted,
                 COALESCE(u.guardian_name, '') as guardian_name,
                 COALESCE(u.school_name, '') as school_name,
                 COALESCE(u.udise_code, '') as udise_code,
@@ -706,11 +725,11 @@ async def department_dashboard(
                 (SELECT COUNT(*) FROM lesson_progress lp WHERE lp.user_id = u.id AND lp.is_completed = 1) as completed_lessons_count,
                 (SELECT COALESCE(AVG(qa.score_percent), 0) FROM quiz_attempts qa WHERE qa.user_id = u.id) as avg_quiz_score
             FROM users u
-            WHERE u.role = 'student'{dept_filter_sql}{search_sql}
+            WHERE u.role = 'student'{dept_filter_sql}{state_sql}{unassigned_sql}{search_sql}
             ORDER BY u.user_id ASC
             LIMIT ? OFFSET ?
         """
-        cursor.execute(query, dept_filter_params + search_params + [page_size, offset])
+        cursor.execute(query, dept_filter_params + state_params + search_params + [page_size, offset])
         student_rows = [dict(r) for r in cursor.fetchall()]
         for s in student_rows:
             s["avg_quiz_score"] = round(s["avg_quiz_score"], 1)
@@ -761,6 +780,11 @@ async def department_dashboard(
             ORDER BY created_at DESC
         """)
         dashboard_viewers = [dict(v) for v in cursor.fetchall()]
+
+    state_program_analytics = get_state_program_analytics(state_filter=state_filter)
+    state_configs_map = get_all_state_configs()
+    course_states_map = get_course_states_map()
+    unassigned_total, unassigned_students = get_unassigned_global_pool_students(state_filter=state_filter, search=search, limit=100, offset=0)
 
     return templates.TemplateResponse("department_dashboard.html", {
         "request": request,
@@ -836,7 +860,16 @@ async def department_dashboard(
         "mentoring_sessions": get_admin_pending_mentoring_sessions(),
         "department_buckets": get_all_departments(),
         "all_departments": get_all_departments(),
-        "answer_sheets_summary": answer_sheets_summary
+        "answer_sheets_summary": answer_sheets_summary,
+        # State Schemes, Branding, State-Program Dashboards & Unassigned Global Pool
+        "indian_states": INDIAN_STATES,
+        "state_filter": state_filter or "all",
+        "unassigned_only": unassigned_only,
+        "state_program_analytics": state_program_analytics,
+        "state_configs_map": state_configs_map,
+        "course_states_map": course_states_map,
+        "unassigned_total": unassigned_total,
+        "unassigned_students": unassigned_students
     })
 
 @router.post("/department/courses/assign")
@@ -873,8 +906,10 @@ async def assign_course_to_students(
                     cursor.execute("INSERT OR IGNORE INTO enrollments (user_id, course_id) VALUES (?, ?)", (st["id"], course_id))
                     assigned_count += 1
                     assigned_user_ids.append(st["id"])
-                    if not st["department"] and course["department"]:
-                        cursor.execute("UPDATE users SET department = ? WHERE id = ?", (course["department"], st["id"]))
+                    if (not st["department"] or st["department"] == "Global Pool") and course["department"]:
+                        cursor.execute("UPDATE users SET department = ?, signup_course_unlisted = 0 WHERE id = ?", (course["department"], st["id"]))
+                    else:
+                        cursor.execute("UPDATE users SET signup_course_unlisted = 0 WHERE id = ?", (st["id"],))
 
         # 2. Assign by entire School / District batch
         if school_filter and school_filter.strip() and school_filter != "all":
@@ -903,6 +938,8 @@ async def assign_course_to_students(
             )
         log_audit(user["id"], "ASSIGN_COURSE", "courses", str(course_id), f"Assigned course {course['title']} to {assigned_count} students", conn=conn)
 
+    analytics_cache.clear()
+    invalidate_user_cache()
     return RedirectResponse(url=f"/department?tab=courses&assigned={assigned_count}", status_code=303)
 
 @router.post("/department/courses/unassign")
@@ -2172,6 +2209,140 @@ async def api_department_students_paginated(
         "total_pages": max(1, (total + page_size - 1) // page_size),
         "students": rows
     })
+
+
+@router.get("/api/department/states/{state_name}/config")
+async def api_get_state_scheme_config(request: Request, state_name: str):
+    """Returns full state branding config & currently mapped course IDs for admin editor."""
+    require_dept_admin_or_teacher(request)
+    cfg = get_state_config(state_name) or {}
+    mapped_courses = get_courses_for_state(state_name)
+    return JSONResponse({
+        "status": "success",
+        "state_name": state_name,
+        "config": cfg,
+        "mapped_course_ids": [c["id"] for c in mapped_courses],
+        "mapped_courses": mapped_courses
+    })
+
+
+@router.post("/department/states/map-courses")
+async def handle_map_courses_to_state(request: Request):
+    """Super Admin / Admin maps courses/schemes to an Indian State."""
+    admin = require_dept_admin(request)
+    content_type = request.headers.get("content-type", "")
+    state_name = ""
+    course_ids = []
+
+    if "application/json" in content_type:
+        body = await request.json()
+        state_name = str(body.get("state_name", "")).strip()
+        course_ids = body.get("course_ids", [])
+    else:
+        form = await request.form()
+        state_name = str(form.get("state_name", "")).strip()
+        course_ids = form.getlist("course_ids")
+
+    if not state_name or state_name not in INDIAN_STATES:
+        raise HTTPException(status_code=400, detail="Please select a valid Indian State.")
+
+    mapped = set_state_courses(state_name=state_name, course_ids=course_ids, admin_user_id=admin["id"])
+    analytics_cache.clear()
+
+    if "application/json" in content_type:
+        return JSONResponse({"status": "success", "state_name": state_name, "mapped_courses": mapped})
+    return RedirectResponse(url=f"/department?tab=state-schemes&state_filter={state_name}&state_saved=1", status_code=303)
+
+
+@router.post("/department/states/branding")
+async def handle_update_state_branding(
+    request: Request,
+    state_name: str = Form(...),
+    scheme_title: str = Form(""),
+    primary_color: str = Form("#4f46e5"),
+    secondary_color: str = Form("#06b6d4"),
+    welcome_message: str = Form(""),
+    clear_banner: int = Form(0),
+    clear_logo: int = Form(0),
+    banner_file: UploadFile = File(None),
+    logo_file: UploadFile = File(None)
+):
+    """Super Admin / Admin configures per-state Banner, Logo upload, and Colour Scheme."""
+    admin = require_dept_admin(request)
+    clean_state = state_name.strip()
+    if clean_state not in INDIAN_STATES:
+        raise HTTPException(status_code=400, detail="Please select a valid Indian State.")
+
+    states_upload_dir = os.path.join(UPLOAD_DIR, "states")
+    os.makedirs(states_upload_dir, exist_ok=True)
+    slug = re.sub(r'[^a-z0-9]+', '_', clean_state.lower()).strip('_')
+
+    new_banner_url = None
+    if hasattr(banner_file, "filename") and banner_file.filename:
+        ext = os.path.splitext(banner_file.filename)[1].lower()
+        if ext in [".png", ".jpg", ".jpeg", ".webp", ".svg"]:
+            contents = await banner_file.read()
+            if contents:
+                fname = f"{slug}_banner_{uuid.uuid4().hex[:8]}{ext}"
+                with open(os.path.join(states_upload_dir, fname), "wb") as f:
+                    f.write(contents)
+                new_banner_url = f"/static/uploads/states/{fname}"
+
+    new_logo_url = None
+    if hasattr(logo_file, "filename") and logo_file.filename:
+        ext = os.path.splitext(logo_file.filename)[1].lower()
+        if ext in [".png", ".jpg", ".jpeg", ".webp", ".svg"]:
+            contents = await logo_file.read()
+            if contents:
+                fname = f"{slug}_logo_{uuid.uuid4().hex[:8]}{ext}"
+                with open(os.path.join(states_upload_dir, fname), "wb") as f:
+                    f.write(contents)
+                new_logo_url = f"/static/uploads/states/{fname}"
+
+    upsert_state_config(
+        state_name=clean_state,
+        scheme_title=scheme_title,
+        banner_url=new_banner_url,
+        logo_url=new_logo_url,
+        primary_color=primary_color,
+        secondary_color=secondary_color,
+        welcome_message=welcome_message,
+        clear_banner=bool(clear_banner),
+        clear_logo=bool(clear_logo),
+        admin_user_id=admin["id"]
+    )
+    analytics_cache.clear()
+    return RedirectResponse(url=f"/department?tab=state-schemes&state_filter={clean_state}&branding_saved=1", status_code=303)
+
+
+@router.get("/api/department/global-pool-students")
+async def api_global_pool_unassigned_students(
+    request: Request,
+    state_filter: str = None,
+    search: str = None,
+    page: int = 1,
+    page_size: int = 50
+):
+    """Returns students currently in the Global Pool with zero assigned courses."""
+    require_dept_admin_or_teacher(request)
+    page = max(1, page)
+    page_size = min(200, max(10, page_size))
+    offset = (page - 1) * page_size
+    total, rows = get_unassigned_global_pool_students(
+        state_filter=state_filter,
+        search=search,
+        limit=page_size,
+        offset=offset
+    )
+    return JSONResponse({
+        "status": "success",
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": max(1, (total + page_size - 1) // page_size),
+        "students": rows
+    })
+
 
 
 

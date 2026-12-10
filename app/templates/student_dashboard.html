@@ -4,45 +4,51 @@
 
 {% block content %}
 {% set brand = get_branding() %}
+{% set state_cfg = get_user_state_config(user) %}
 <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
-    <!-- Department Banner & Student Header -->
-    <div class="relative rounded-3xl overflow-hidden shadow-xl border border-slate-200/80">
-        <div class="absolute inset-0 bg-cover bg-center" style="background-image: url('{{ department_info.banner_url if department_info and department_info.banner_url else 'https://images.unsplash.com/photo-1546410531-bb4caa6b424d?w=1200&auto=format&fit=crop&q=80' }}');">
-            <div class="absolute inset-0 bg-gradient-to-r from-slate-950/90 via-indigo-950/85 to-slate-900/80"></div>
+    <!-- State Branding & Student Welcome Card (Banner & Logo only visible to students when uploaded for their State) -->
+    <div class="relative rounded-3xl overflow-hidden shadow-xl border border-slate-200/80"
+         style="background: linear-gradient(135deg, {{ state_cfg.primary_color if (state_cfg and state_cfg.primary_color) else '#0f172a' }}, {{ state_cfg.secondary_color if (state_cfg and state_cfg.secondary_color) else '#312e81' }});">
+        {% if state_cfg and state_cfg.banner_url %}
+        <div class="absolute inset-0 bg-cover bg-center" style="background-image: url('{{ state_cfg.banner_url }}');">
+            <div class="absolute inset-0 bg-slate-950/65"></div>
         </div>
+        {% endif %}
         <div class="relative z-10 p-6 sm:p-8 text-white flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
             <div class="flex items-center gap-4 sm:gap-5">
-                {% if user.avatar_url %}
+                {% if state_cfg and state_cfg.logo_url %}
+                <img src="{{ state_cfg.logo_url }}" alt="{{ user.state }} Logo" class="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl object-contain bg-white/95 p-1.5 border border-white/30 shadow-lg shrink-0">
+                {% elif user.avatar_url %}
                 <img src="{{ user.avatar_url }}" alt="{{ user.full_name }}" class="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl object-cover border-2 border-white/20 shadow-lg shrink-0">
                 {% else %}
-                <div class="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl bg-indigo-500/40 border border-white/20 flex items-center justify-center text-white text-2xl font-bold shadow-lg shrink-0">
+                <div class="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl bg-white/15 border border-white/20 flex items-center justify-center text-white text-2xl font-bold shadow-lg shrink-0">
                     {{ user.full_name[:1].upper() }}
                 </div>
                 {% endif %}
                 <div>
-                    <div class="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-white/10 text-indigo-200 text-xs font-semibold backdrop-blur-sm mb-2 border border-white/10">
-                        <i class="fa-solid fa-graduation-cap text-indigo-300"></i>
-                        <span>{{ department_info.name if department_info else (user.department or 'Foreign Language') }} Department</span>
-                        <span>•</span>
-                        <span>{% if courses %}Enrolled in: {{ courses|map(attribute='title')|join(', ') }}{% elif user.enrolled_courses_summary %}Enrolled in: {{ user.enrolled_courses_summary }}{% else %}Enrolled in: Curriculum{% endif %}</span>
-                        <span>•</span>
-                        <span class="italic text-indigo-300">{{ department_info.branding_tagline if department_info else 'transforming education' }}</span>
+                    <div class="inline-flex flex-wrap items-center gap-1.5 px-3 py-1 rounded-full bg-white/10 text-white/95 text-xs font-semibold backdrop-blur-sm mb-2 border border-white/15">
+                        {% if user.state %}
+                        <i class="fa-solid fa-location-dot"></i>
+                        <span>{{ user.state }}{% if state_cfg and state_cfg.scheme_title %} &bull; {{ state_cfg.scheme_title }}{% endif %}</span>
+                        <span>&bull;</span>
+                        {% endif %}
+                        <span>{% if courses %}Enrolled in: {{ courses|map(attribute='title')|join(', ') }}{% elif user.enrolled_courses_summary %}Enrolled in: {{ user.enrolled_courses_summary }}{% else %}Global Pool (Course Pending){% endif %}</span>
                     </div>
                     <h1 class="text-2xl sm:text-3xl font-bold tracking-tight">Welcome {{ user.full_name }}!</h1>
-                    <p class="mt-1 text-slate-300 text-xs sm:text-sm max-w-2xl leading-relaxed">
-                        {{ department_info.welcome_message if department_info and department_info.welcome_message else "Welcome to your student learning portal. Master your curriculum with curated modules, video lessons, and interactive doubt clearing." }}
+                    <p class="mt-1 text-white/85 text-xs sm:text-sm max-w-2xl leading-relaxed">
+                        {{ (state_cfg.welcome_message if (state_cfg and state_cfg.welcome_message) else None) or (department_info.welcome_message if department_info and department_info.welcome_message else "Welcome to your student learning portal. Master your curriculum with curated modules, video lessons, and interactive doubt clearing.") }}
                     </p>
                 </div>
             </div>
 
             <div class="flex items-center gap-3 shrink-0">
-                <button type="button" onclick="openRequestMentoringModal()" class="px-4 py-2 rounded-xl bg-white text-indigo-700 hover:bg-slate-50 text-xs font-bold transition flex items-center gap-2 shadow-sm">
-                    <i class="fa-solid fa-comments text-indigo-600"></i>
+                <button type="button" onclick="openRequestMentoringModal()" class="px-4 py-2 rounded-xl bg-white text-slate-900 hover:bg-slate-50 text-xs font-bold transition flex items-center gap-2 shadow-sm">
+                    <i class="fa-solid fa-comments theme-text"></i>
                     <span>Request 1-on-1 Mentoring</span>
                 </button>
-                <a href="/profile" class="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/20 backdrop-blur-sm border border-white/15 text-xs font-semibold text-white transition flex items-center gap-2">
+                <a href="/profile" class="px-4 py-2 rounded-xl bg-white/15 hover:bg-white/25 backdrop-blur-sm border border-white/20 text-xs font-semibold text-white transition flex items-center gap-2">
                     <i class="fa-solid fa-id-badge"></i>
-                    <span>Profile & Photo</span>
+                    <span>Profile &amp; Photo</span>
                 </a>
             </div>
         </div>
@@ -187,12 +193,15 @@
                 {% endfor %}
             </div>
         {% else %}
-            <div class="bg-white rounded-2xl border border-slate-200 p-12 text-center max-w-md mx-auto">
-                <div class="w-12 h-12 bg-slate-100 text-slate-400 rounded-full flex items-center justify-center mx-auto mb-3">
-                    <i class="fa-solid fa-book text-xl"></i>
+            <div class="bg-white rounded-2xl border border-amber-200 bg-amber-50/30 p-10 text-center max-w-lg mx-auto space-y-2">
+                <div class="w-12 h-12 bg-amber-100 text-amber-600 rounded-full flex items-center justify-center mx-auto mb-2">
+                    <i class="fa-solid fa-hourglass-half text-xl"></i>
                 </div>
-                <h3 class="font-bold text-slate-800 text-base">No Enrolled Courses Yet</h3>
-                <p class="text-xs text-slate-500 mt-1">Your department administrator or teacher will assign courses to your batch shortly.</p>
+                <span class="inline-block px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-bold uppercase tracking-wider">Global Pool &bull; Pending Assignment</span>
+                <h3 class="font-bold text-slate-900 text-base">No Course Assigned Yet</h3>
+                <p class="text-xs text-slate-600 leading-relaxed">
+                    Your account is active in the <strong>Global Pool</strong>{% if user.state %} ({{ user.state }}){% endif %}. Super Administration can review your profile and assign your course/scheme shortly.
+                </p>
             </div>
         {% endif %}
     </div>
